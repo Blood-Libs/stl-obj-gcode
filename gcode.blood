@@ -1,0 +1,911 @@
+/// RS-274 / Marlin / Klipper / RepRap `.gcode` parser, formatter, zero-allocation XOR checksum
+/// verifier, modal 3D print simulator & estimator (including exact `G2`/`G3` circular arcs),
+/// and RFC 8259 JSON report serializer.
+namespace stl_obj_gcode
+
+/// Standard PLA filament density in `g/cm^3`.
+pub const DENSITY_PLA: f64 = 1.24
+/// Standard PETG filament density in `g/cm^3`.
+pub const DENSITY_PETG: f64 = 1.27
+/// Standard ABS filament density in `g/cm^3`.
+pub const DENSITY_ABS: f64 = 1.04
+/// Standard TPU filament density in `g/cm^3`.
+pub const DENSITY_TPU: f64 = 1.21
+
+/// Default assumed feedrate (`mm/min`) if a move occurs before any `F` parameter is emitted (`1500 mm/min = 25 mm/s`).
+pub const DEFAULT_GCODE_FEEDRATE_MM_MIN: f64 = 1500.0
+
+/// Parsed single G-code line.
+@derive(Eq, Show)
+pub struct GcodeLine {
+    pub command: Option<(u8, u32)>,
+    pub params: Vec<(u8, f64)>,
+    pub line_number: Option<u32>,
+    pub checksum: Option<u8>,
+    pub comment: Option<str>,
+}
+
+/// Construct an empty `GcodeLine`.
+pub fn GcodeLine.empty() -> GcodeLine {
+    GcodeLine {
+        command: .None,
+        params: Vec.new<(u8, f64)>(),
+        line_number: .None,
+        checksum: .None,
+        comment: .None,
+    }
+}
+
+/// Look up the first parameter matching ASCII `letter` (case-insensitive).
+pub fn GcodeLine.param(line: GcodeLine, letter: u8) -> Option<f64> {
+    let want: u8 = ascii_upper(letter)
+    for i in 0u64..line.params.len() {
+        if line.params[i].0 == want {
+            return .Some(line.params[i].1)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `line` contains parameter `letter` (case-insensitive).
+@inline
+pub fn GcodeLine.has_param(line: GcodeLine, letter: u8) -> bool {
+    line.param(letter).is_some()
+}
+
+/// Returns `true` when `line` has no command, parameters, line number, checksum, or comment.
+@inline
+pub fn GcodeLine.is_empty(line: GcodeLine) -> bool {
+    line.command.is_none()
+        && line.params.is_empty()
+        && line.line_number.is_none()
+        && line.checksum.is_none()
+        && line.comment.is_none()
+}
+
+/// Sequence of parsed G-code lines.
+@derive(Eq, Show)
+pub struct GcodeProgram {
+    pub lines: Vec<GcodeLine>,
+}
+
+/// Construct an empty `GcodeProgram`.
+pub fn GcodeProgram.new() -> GcodeProgram {
+    GcodeProgram { lines: Vec.new<GcodeLine>() }
+}
+
+/// Number of lines in `prog`.
+@inline
+pub fn GcodeProgram.len(prog: GcodeProgram) -> u64 {
+    prog.lines.len()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation RepRap / RS-274 XOR Checksum (`*cs`)
+// ---------------------------------------------------------------------------
+
+/// Compute the RepRap XOR checksum over all bytes in `payload`. Zero allocations.
+@inline
+pub fn compute_gcode_checksum(payload: [u8]) -> u8 {
+    let cs: u8 = 0u8
+    for i in 0u64..payload.len() {
+        cs = cs ^ payload[i]
+    }
+    cs
+}
+
+/// Find the byte offset of `*` outside `;` and `(...)` comments in a single line, or `.None`.
+priv fn find_checksum_star(line: [u8]) -> Option<u64> {
+    let in_paren: bool = false
+    for i in 0u64..line.len() {
+        let b: u8 = line[i]
+        if in_paren {
+            if b == ')' {
+                in_paren = false
+            }
+        } else if b == ';' {
+            return .None
+        } else if b == '(' {
+            in_paren = true
+        } else if b == '*' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Zero-allocation RepRap XOR checksum verifier operating directly over raw line bytes.
+///
+/// Locates `*<digits>` outside `;` and `(...)` comments, computes the XOR of every byte
+/// preceding `*`, and checks that the decimal checksum `0..=255` matches exactly (allowing only
+/// trailing ASCII whitespace or a comment after the checksum digits). Returns `false` if no `*`
+/// checksum is present, if the checksum syntax is malformed, or if the XOR value mismatches.
+/// Provable under `@budget(max_heap_allocs: 0)`.
+pub fn verify_gcode_checksum_bytes(line: [u8]) -> bool {
+    let .Some(star) = find_checksum_star(line) else {
+        return false
+    }
+    let n: u64 = line.len()
+    let pos: u64 = star + 1u64
+    let digits: u64 = 0u64
+    let val: u32 = 0u32
+    while pos < n && is_ascii_digit(line[pos]) {
+        val = val * 10u32 + (line[pos] - '0').to_u32()
+        if val > 255u32 {
+            return false
+        }
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    while pos < n && is_ascii_ws(line[pos]) {
+        pos += 1u64
+    }
+    if pos < n && line[pos] != ';' && line[pos] != '(' {
+        return false
+    }
+    let expected: u8 = compute_gcode_checksum(line[0u64..star])
+    val.to_u8() == expected
+}
+
+/// Zero-allocation RepRap XOR checksum verifier for a `str` G-code line.
+/// Provable under `@budget(max_heap_allocs: 0)`.
+@inline
+pub fn verify_gcode_checksum(line: str) -> bool {
+    verify_gcode_checksum_bytes(line)
+}
+
+// ---------------------------------------------------------------------------
+// G-code Parser & Formatter
+// ---------------------------------------------------------------------------
+
+priv fn is_number_start(b: u8) -> bool {
+    is_ascii_digit(b) || b == '+' || b == '-' || b == '.'
+}
+
+/// Scan the end of a floating-point literal starting at `start` (handling sign, dot, and optional `e`/`E` exponent).
+priv fn scan_gcode_number_end(line: [u8], start: u64) -> u64 {
+    let n: u64 = line.len()
+    let p: u64 = start
+    if p < n && (line[p] == '+' || line[p] == '-') {
+        p += 1u64
+    }
+    let saw_digit: bool = false
+    while p < n && is_ascii_digit(line[p]) {
+        saw_digit = true
+        p += 1u64
+    }
+    if p < n && line[p] == '.' {
+        p += 1u64
+        while p < n && is_ascii_digit(line[p]) {
+            saw_digit = true
+            p += 1u64
+        }
+    }
+    // Only consume `e`/`E` exponent when followed by a valid exponent (not the extruder `E` word!).
+    // In G-code, `X10E1.5` means `X10` followed by `E1.5`! Scientific notation only makes sense if
+    // `e`/`E` is followed by `+`/`-` + digit, and even then in G-code `E-0.8` is a retraction!
+    // Therefore, in G-code tokenization, never eat `E`/`e` as an exponent: `E` is always the extruder word.
+    if !saw_digit {
+        return start
+    }
+    p
+}
+
+priv fn append_comment(mut dst: std.bytes.Bytes, slice: [u8]) {
+    let s: u64 = 0u64
+    let e: u64 = slice.len()
+    while s < e && is_horiz_ws(slice[s]) {
+        s += 1u64
+    }
+    while e > s && is_horiz_ws(slice[e - 1u64]) {
+        e -= 1u64
+    }
+    if e <= s {
+        return
+    }
+    if !dst.is_empty() {
+        dst.push_str("; ")
+    }
+    dst.push_bytes(slice[s..e])
+}
+
+/// Parse a single G-code line (with 1-based `line_no` for diagnostics).
+///
+/// Validates RepRap `*cs` XOR checksums when present, parses `; ...` and `(...)` inline comments,
+/// `N<u32>` line numbers, primary commands (`G`, `M`, `T`, `O`), both spaced (`G1 X10 Y20`) and
+/// compact (`G1X10Y20`) RS-274 parameter words, flag-only homing axes (`G28 X Y`), and `M117`/`M118`
+/// display strings.
+pub fn parse_gcode_line(src: str, line_no: u64) -> GcodeLine fails { CadError } {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    // Strip trailing `\r`/`\n` if caller passed a line ending.
+    while n > 0u64 && (raw[n - 1u64] == '\r' || raw[n - 1u64] == '\n') {
+        n -= 1u64
+    }
+    let line: [u8] = raw[0u64..n]
+
+    let comment_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_comment: bool = false
+
+    // Step 1: Check for `*cs` checksum outside comments and verify XOR over raw prefix.
+    let code_limit: u64 = n
+    let checksum: Option<u8> = .None
+    if find_checksum_star(line) is .Some(star) {
+        let p: u64 = star + 1u64
+        let digits: u64 = 0u64
+        let val: u32 = 0u32
+        while p < n && is_ascii_digit(line[p]) {
+            val = val * 10u32 + (line[p] - '0').to_u32()
+            if val > 255u32 {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+            digits += 1u64
+            p += 1u64
+        }
+        if digits == 0u64 {
+            fail CadError.InvalidGcodeSyntax { line: line_no }
+        }
+        let expected: u8 = compute_gcode_checksum(line[0u64..star])
+        let found: u8 = val.to_u8()
+        if found != expected {
+            fail CadError.InvalidGcodeChecksum { line: line_no, expected, found }
+        }
+        checksum = .Some(found)
+        code_limit = star
+
+        // Capture any trailing comment after `*cs`.
+        while p < n && is_horiz_ws(line[p]) {
+            p += 1u64
+        }
+        if p < n {
+            if line[p] == ';' {
+                has_comment = true
+                append_comment(mut comment_buf, line[(p + 1u64)..n])
+            } else if line[p] == '(' {
+                let close: u64 = p + 1u64
+                while close < n && line[close] != ')' {
+                    close += 1u64
+                }
+                if close >= n {
+                    fail CadError.InvalidGcodeSyntax { line: line_no }
+                }
+                has_comment = true
+                append_comment(mut comment_buf, line[(p + 1u64)..close])
+            } else {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+        }
+    }
+
+    // Step 2: Strip `;` comments and extract `(...)` inline comments from `line[0..code_limit]`.
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(code_limit)
+    let i: u64 = 0u64
+    while i < code_limit {
+        let b: u8 = line[i]
+        if b == ';' {
+            has_comment = true
+            append_comment(mut comment_buf, line[(i + 1u64)..code_limit])
+            break
+        } else if b == '(' {
+            let start_c: u64 = i + 1u64
+            i = start_c
+            while i < code_limit && line[i] != ')' {
+                i += 1u64
+            }
+            if i >= code_limit {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+            has_comment = true
+            append_comment(mut comment_buf, line[start_c..i])
+            // Replace inline comment with a separator space so adjacent tokens don't fuse.
+            cleaned.push_byte(' ')
+            i += 1u64
+        } else {
+            cleaned.push_byte(b)
+            i += 1u64
+        }
+    }
+
+    // Step 3: Parse line number, primary command, and numeric parameters from `cleaned`.
+    let code: [u8] = cleaned.view_of()
+    let clen: u64 = code.len()
+    let pos: u64 = 0u64
+    let line_number: Option<u32> = .None
+    let command: Option<(u8, u32)> = .None
+    let params: Vec<(u8, f64)> = Vec.new<(u8, f64)>()
+
+    while pos < clen {
+        while pos < clen && is_horiz_ws(code[pos]) {
+            pos += 1u64
+        }
+        if pos >= clen {
+            break
+        }
+        let ch: u8 = code[pos]
+        // RS-274 tape marker `%` on its own line.
+        if ch == '%' && command.is_none() && params.is_empty() && line_number.is_none() {
+            pos += 1u64
+            while pos < clen && is_horiz_ws(code[pos]) {
+                pos += 1u64
+            }
+            if pos < clen {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+            break
+        }
+        if !is_ascii_alpha(ch) {
+            fail CadError.InvalidGcodeSyntax { line: line_no }
+        }
+        let letter: u8 = ascii_upper(ch)
+        pos += 1u64
+        while pos < clen && is_horiz_ws(code[pos]) {
+            pos += 1u64
+        }
+
+        if letter == 'N' && line_number.is_none() && command.is_none() && params.is_empty() {
+            let ns: u64 = pos
+            while pos < clen && is_ascii_digit(code[pos]) {
+                pos += 1u64
+            }
+            if pos == ns {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+            line_number = .Some(parse_u32_bytes(code[ns..pos], line_no)?)
+        } else if (letter == 'G' || letter == 'M' || letter == 'T') && command.is_none() {
+            let cs: u64 = pos
+            while pos < clen && is_ascii_digit(code[pos]) {
+                pos += 1u64
+            }
+            if pos == cs {
+                fail CadError.InvalidGcodeSyntax { line: line_no }
+            }
+            let num: u32 = parse_u32_bytes(code[cs..pos], line_no)?
+            command = .Some((letter, num))
+            // `M117` / `M118` carry free-form display/echo text for the rest of the line.
+            if letter == 'M' && (num == 117u32 || num == 118u32) {
+                if pos < clen {
+                    has_comment = true
+                    append_comment(mut comment_buf, code[pos..clen])
+                }
+                break
+            }
+        } else {
+            // Parameter word: allow flag-only axis letters (e.g. `G28 X Y`) when no numeric token follows.
+            if pos >= clen || !is_number_start(code[pos]) {
+                let is_flag_cmd: bool = match command {
+                    .Some(('G', 28u32)) => true,
+                    .Some(('M', 84u32)) => true,
+                    .Some(('M', 18u32)) => true,
+                    _ => false,
+                }
+                if is_flag_cmd {
+                    params.push((letter, 0.0))
+                } else {
+                    fail CadError.InvalidGcodeSyntax { line: line_no }
+                }
+            } else {
+                let num_end: u64 = scan_gcode_number_end(code, pos)
+                if num_end == pos {
+                    fail CadError.InvalidGcodeSyntax { line: line_no }
+                }
+                let val: f64 = parse_finite_f64_bytes(code[pos..num_end], line_no)?
+                params.push((letter, val))
+                pos = num_end
+            }
+        }
+    }
+
+    let comment: Option<str> = if has_comment {
+        .Some(bytes_to_str_checked(comment_buf.view_of(), 0u64)?)
+    } else {
+        .None
+    }
+
+    GcodeLine {
+        command,
+        params,
+        line_number,
+        checksum,
+        comment,
+    }
+}
+
+/// Parse an entire `.gcode` program string into a `GcodeProgram`.
+pub fn parse_gcode(src: str) -> GcodeProgram fails { CadError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let lines: Vec<GcodeLine> = Vec.new<GcodeLine>()
+    let idx: u64 = 0u64
+    let line_no: u64 = 0u64
+
+    while idx < n {
+        line_no += 1u64
+        let start: u64 = idx
+        while idx < n && bytes[idx] != '\n' {
+            idx += 1u64
+        }
+        let end: u64 = if idx > start && bytes[idx - 1u64] == '\r' {
+            idx - 1u64
+        } else {
+            idx
+        }
+        if idx < n && bytes[idx] == '\n' {
+            idx += 1u64
+        }
+        let slice_str: str = bytes_to_str_checked(bytes[start..end], start)?
+        lines.push(parse_gcode_line(slice_str, line_no)?)
+    }
+    GcodeProgram { lines }
+}
+
+/// Format a single `GcodeLine` back to canonical G-code text.
+///
+/// When `line.checksum` is `.Some(_)`, recomputes the RepRap XOR checksum over the formatted
+/// command prefix so the emitted `*<cs>` is guaranteed valid on re-parse.
+pub fn format_gcode_line(line: GcodeLine) -> str {
+    let prefix: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    let need_sp: bool = false
+    if line.line_number is .Some(n) {
+        prefix.push_byte('N')
+        prefix.push_u64(n.to_u64())
+        need_sp = true
+    }
+    if line.command is .Some((letter, code)) {
+        let u: u8 = ascii_upper(letter)
+        if need_sp { prefix.push_byte(' ') }
+        if u < 128u8 { prefix.push_byte(u) } else { prefix.push_byte('?') }
+        prefix.push_u64(code.to_u64())
+        need_sp = true
+    }
+    for i in 0u64..line.params.len() {
+        let (p_letter, p_val) = line.params[i]
+        let u: u8 = ascii_upper(p_letter)
+        if need_sp { prefix.push_byte(' ') }
+        if u < 128u8 { prefix.push_byte(u) } else { prefix.push_byte('?') }
+        push_f64_clean(mut prefix, p_val)
+        need_sp = true
+    }
+
+    let out: std.text.Builder = std.text.Builder.with_capacity(prefix.len() + 32u64)
+    let pview: [u8] = prefix.view_of()
+    if pview.len() > 0u64 {
+        out.push_str(prefix.to_str())
+    }
+    if line.checksum.is_some() {
+        let cs: u8 = compute_gcode_checksum(pview)
+        out.push_byte('*')
+        out.push_u64(cs.to_u64())
+    }
+    if line.comment is .Some(c) {
+        if !out.is_empty() {
+            out.push_byte(' ')
+        }
+        out.push_byte(';')
+        if !c.is_empty() {
+            out.push_byte(' ')
+            out.push_str(c)
+        }
+    }
+    out.finish()
+}
+
+/// Format a `GcodeProgram` to newline-delimited canonical G-code text.
+pub fn format_gcode(prog: GcodeProgram) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(prog.lines.len() * 36u64)
+    for i in 0u64..prog.lines.len() {
+        out.push_str(format_gcode_line(prog.lines[i]))
+        out.push_byte('\n')
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 3D Print Simulator & Estimator (`analyze_gcode`)
+// ---------------------------------------------------------------------------
+
+/// Quantitative print time, filament consumption, temperature, and bounding box estimate
+/// produced by simulating a `GcodeProgram`.
+@derive(Eq, Show)
+pub struct PrintEstimate {
+    pub bounding_box_print: Option<BoundingBox3>,
+    pub travel_distance_mm: f64,
+    pub extrusion_distance_mm: f64,
+    pub filament_used_mm: f64,
+    pub filament_volume_cm3: f64,
+    pub estimated_duration_secs: f64,
+    pub layer_count: u64,
+    pub max_hotend_c: f64,
+    pub max_bed_c: f64,
+    pub retraction_count: u64,
+    pub move_count: u64,
+    pub arc_count: u64,
+}
+
+/// Estimated printed part mass in grams given filament material density (`g/cm^3`, e.g. `1.24` for PLA).
+@inline
+pub fn PrintEstimate.filament_weight_g(est: PrintEstimate, density_g_cm3: f64) -> f64 {
+    clean_zero(est.filament_volume_cm3 * density_g_cm3)
+}
+
+/// Deterministic SipHash-1-3 key for distinct Z-layer tracking (`caps: []`).
+priv fn layer_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x47u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0x4Cu8, 0x41u8, 0x59u8,
+        0x45u8, 0x52u8, 0x53u8, 0x5Au8, 0x54u8, 0x52u8, 0x4Bu8, 0x01u8,
+    ])
+}
+
+@inline
+priv fn expand_opt_bbox(mut bbox: Option<BoundingBox3>, p: Vec3) {
+    match bbox {
+        .None => bbox = .Some(BoundingBox3.from_point(p)),
+        .Some(b) => {
+            let cur: BoundingBox3 = b
+            cur.expand(p)
+            bbox = .Some(cur)
+        },
+    }
+}
+
+/// Normalize an angle in radians into `[0, TAU)`.
+@inline
+priv fn norm_angle_pos(a: f64) -> f64 {
+    let r: f64 = a.rem_euclid(std.f64.TAU)
+    if r >= std.f64.TAU { 0.0 } else { r }
+}
+
+/// Expand `bbox` with any cardinal circle extremes (`0`, `pi/2`, `pi`, `3*pi/2`) crossed by an arc
+/// of center `(cx, cy)`, radius `r`, starting at `a0`, sweeping `sweep` radians in direction `cw`.
+priv fn expand_arc_extremes(
+    mut bbox: Option<BoundingBox3>,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    a0: f64,
+    sweep: f64,
+    cw: bool,
+    z_min: f64,
+    z_max: f64,
+) {
+    let cardinals: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 3.0 * std.f64.HALF_PI]
+    let start_n: f64 = norm_angle_pos(a0)
+    for k in 0u64..4u64 {
+        let ang: f64 = cardinals[k]
+        let delta: f64 = if cw {
+            norm_angle_pos(start_n - ang)
+        } else {
+            norm_angle_pos(ang - start_n)
+        }
+        if delta > 0.0 && delta < sweep {
+            let px: f64 = cx + r * ang.cos()
+            let py: f64 = cy + r * ang.sin()
+            expand_opt_bbox(mut bbox, Vec3 { x: px, y: py, z: z_min })
+            expand_opt_bbox(mut bbox, Vec3 { x: px, y: py, z: z_max })
+        }
+    }
+}
+
+/// Compute exact 3D helical arc length and optionally expand `bbox` for a `G2` (CW) or `G3` (CCW) move.
+priv fn simulate_arc(
+    line: GcodeLine,
+    cw: bool,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    unit_scale: f64,
+    extruding: bool,
+    mut bbox: Option<BoundingBox3>,
+) -> f64 {
+    let dz: f64 = z1 - z0
+    let has_ij: bool = line.has_param('I') || line.has_param('J')
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let r: f64 = 0.0
+    let a0: f64 = 0.0
+    let sweep: f64 = 0.0
+
+    if has_ij {
+        let ioff: f64 = (line.param('I') ?? 0.0) * unit_scale
+        let joff: f64 = (line.param('J') ?? 0.0) * unit_scale
+        cx = x0 + ioff
+        cy = y0 + joff
+        r = std.f64.hypot(x0 - cx, y0 - cy)
+        if r <= 1e-12 {
+            return std.f64.hypot(std.f64.hypot(x1 - x0, y1 - y0), dz)
+        }
+        a0 = std.f64.atan2(y0 - cy, x0 - cx)
+        let a1: f64 = std.f64.atan2(y1 - cy, x1 - cx)
+        let is_full: bool = (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9
+        if is_full {
+            sweep = std.f64.TAU
+        } else if cw {
+            sweep = norm_angle_pos(a0 - a1)
+            if sweep <= 1e-12 { sweep = std.f64.TAU }
+        } else {
+            sweep = norm_angle_pos(a1 - a0)
+            if sweep <= 1e-12 { sweep = std.f64.TAU }
+        }
+        if extruding {
+            let z_lo: f64 = z0.min(z1)
+            let z_hi: f64 = z0.max(z1)
+            expand_opt_bbox(mut bbox, Vec3 { x: x0, y: y0, z: z0 })
+            expand_opt_bbox(mut bbox, Vec3 { x: x1, y: y1, z: z1 })
+            expand_arc_extremes(mut bbox, cx, cy, r, a0, sweep, cw, z_lo, z_hi)
+        }
+        let arc_xy: f64 = r * sweep
+        return (arc_xy * arc_xy + dz * dz).sqrt()
+    }
+
+    if line.param('R') is .Some(r_raw) {
+        let r_scaled: f64 = r_raw * unit_scale
+        let dx: f64 = x1 - x0
+        let dy: f64 = y1 - y0
+        let chord: f64 = std.f64.hypot(dx, dy)
+        r = r_scaled.abs()
+        if chord > 1e-12 && r >= 0.5 * chord - 1e-9 {
+            let ratio: f64 = (0.5 * chord / r).clamp(0.0, 1.0)
+            let half_angle: f64 = ratio.asin()
+            sweep = if r_scaled >= 0.0 { 2.0 * half_angle } else { std.f64.TAU - 2.0 * half_angle }
+            let h_sq: f64 = r * r - 0.25 * chord * chord
+            let h: f64 = if h_sq > 0.0 { h_sq.sqrt() } else { 0.0 }
+            let mx: f64 = 0.5 * (x0 + x1)
+            let my: f64 = 0.5 * (y0 + y1)
+            let nx: f64 = -dy / chord
+            let ny: f64 = dx / chord
+            // Left normal (+1) gives CCW minor arc / CW major arc; right normal (-1) gives CW minor / CCW major.
+            let left: bool = (cw && r_scaled < 0.0) || (!cw && r_scaled >= 0.0)
+            let sign: f64 = if left { 1.0 } else { -1.0 }
+            cx = mx + sign * h * nx
+            cy = my + sign * h * ny
+            a0 = std.f64.atan2(y0 - cy, x0 - cx)
+            if extruding {
+                let z_lo: f64 = z0.min(z1)
+                let z_hi: f64 = z0.max(z1)
+                expand_opt_bbox(mut bbox, Vec3 { x: x0, y: y0, z: z0 })
+                expand_opt_bbox(mut bbox, Vec3 { x: x1, y: y1, z: z1 })
+                expand_arc_extremes(mut bbox, cx, cy, r, a0, sweep, cw, z_lo, z_hi)
+            }
+            let arc_xy: f64 = r * sweep
+            return (arc_xy * arc_xy + dz * dz).sqrt()
+        }
+    }
+
+    // Fallback: chord length if neither I/J nor valid R was supplied.
+    if extruding {
+        expand_opt_bbox(mut bbox, Vec3 { x: x0, y: y0, z: z0 })
+        expand_opt_bbox(mut bbox, Vec3 { x: x1, y: y1, z: z1 })
+    }
+    ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + dz * dz).sqrt()
+}
+
+/// Simulate a `GcodeProgram` and estimate print geometry, distances, filament usage, weight basis,
+/// layer count, temperatures, retractions, and duration.
+///
+/// Tracks full modal machine state: `G90`/`G91` (XYZ abs/rel), `M82`/`M83` (E abs/rel), `G92`
+/// (position/extruder reset), `G20`/`G21` (in/mm), `G28` (homing), `G0`/`G1` (linear moves),
+/// `G2`/`G3` (exact circular & helical arcs in I/J and R modes), `G4` (dwell), `F` feedrate, and
+/// `M104`/`M109`/`M140`/`M190` target temperatures.
+pub fn analyze_gcode(prog: GcodeProgram, filament_diameter_mm: f64) -> PrintEstimate {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    let e: f64 = 0.0
+    let xyz_rel: bool = false
+    let e_rel: bool = false
+    let e_explicit: bool = false
+    let unit_scale: f64 = 1.0
+    let feedrate: f64 = DEFAULT_GCODE_FEEDRATE_MM_MIN
+
+    let bbox: Option<BoundingBox3> = .None
+    let travel_mm: f64 = 0.0
+    let extrude_mm: f64 = 0.0
+    let net_filament_mm: f64 = 0.0
+    let duration_secs: f64 = 0.0
+    let max_hotend_c: f64 = 0.0
+    let max_bed_c: f64 = 0.0
+    let retraction_count: u64 = 0u64
+    let move_count: u64 = 0u64
+    let arc_count: u64 = 0u64
+    let layer_zs: std.SecureMap<i64, u64> = std.SecureMap.with_key<i64, u64>(layer_sip_key())
+
+    for i in 0u64..prog.lines.len() {
+        let line: view GcodeLine = prog.lines[i]
+        let .Some((letter, code)) = line.command else {
+            continue
+        }
+
+        if letter == 'G' {
+            if code == 0u32 || code == 1u32 || code == 2u32 || code == 3u32 {
+                if line.param('F') is .Some(f_raw) {
+                    let f_scaled: f64 = f_raw * unit_scale
+                    if f_scaled > 0.0 {
+                        feedrate = f_scaled
+                    }
+                }
+                let nx: f64 = match line.param('X') {
+                    .Some(v) => if xyz_rel { x + v * unit_scale } else { v * unit_scale },
+                    .None => x,
+                }
+                let ny: f64 = match line.param('Y') {
+                    .Some(v) => if xyz_rel { y + v * unit_scale } else { v * unit_scale },
+                    .None => y,
+                }
+                let nz: f64 = match line.param('Z') {
+                    .Some(v) => if xyz_rel { z + v * unit_scale } else { v * unit_scale },
+                    .None => z,
+                }
+                let ne: f64 = match line.param('E') {
+                    .Some(v) => if e_rel { e + v * unit_scale } else { v * unit_scale },
+                    .None => e,
+                }
+                let de: f64 = ne - e
+                let is_extruding: bool = de > 1e-9
+                let is_arc: bool = code == 2u32 || code == 3u32
+
+                let dist: f64 = if is_arc {
+                    arc_count += 1u64
+                    simulate_arc(
+                        prog.lines[i],
+                        code == 2u32,
+                        x,
+                        y,
+                        z,
+                        nx,
+                        ny,
+                        nz,
+                        unit_scale,
+                        is_extruding,
+                        mut bbox,
+                    )
+                } else {
+                    let dx: f64 = nx - x
+                    let dy: f64 = ny - y
+                    let dz: f64 = nz - z
+                    let d: f64 = (dx * dx + dy * dy + dz * dz).sqrt()
+                    if is_extruding && d > 1e-9 {
+                        expand_opt_bbox(mut bbox, Vec3 { x, y, z })
+                        expand_opt_bbox(mut bbox, Vec3 { x: nx, y: ny, z: nz })
+                    }
+                    d
+                }
+
+                move_count += 1u64
+                if is_extruding {
+                    extrude_mm += dist
+                    net_filament_mm += de
+                    if dist > 1e-9 {
+                        let z_um: i64 = (nz * 1000.0).round().to_i64()
+                        let prev_cnt: u64 = layer_zs.get_cloned(z_um) ?? 0u64
+                        layer_zs.insert(z_um, prev_cnt + 1u64)
+                    }
+                } else {
+                    travel_mm += dist
+                    if de < -1e-9 {
+                        retraction_count += 1u64
+                        net_filament_mm += de
+                    }
+                }
+
+                let speed_mm_s: f64 = feedrate / 60.0
+                if speed_mm_s > 0.0 {
+                    let move_len: f64 = if dist > 1e-9 { dist } else { de.abs() }
+                    duration_secs += move_len / speed_mm_s
+                }
+
+                x = nx
+                y = ny
+                z = nz
+                e = ne
+            } else if code == 4u32 {
+                // Dwell: `S` seconds, `P` milliseconds.
+                if line.param('S') is .Some(sec) {
+                    if sec > 0.0 { duration_secs += sec }
+                } else if line.param('P') is .Some(ms) {
+                    if ms > 0.0 { duration_secs += ms / 1000.0 }
+                }
+            } else if code == 20u32 {
+                unit_scale = 25.4
+            } else if code == 21u32 {
+                unit_scale = 1.0
+            } else if code == 28u32 {
+                let any_axis: bool = line.has_param('X') || line.has_param('Y') || line.has_param('Z')
+                if !any_axis || line.has_param('X') { x = 0.0 }
+                if !any_axis || line.has_param('Y') { y = 0.0 }
+                if !any_axis || line.has_param('Z') { z = 0.0 }
+            } else if code == 90u32 {
+                xyz_rel = false
+                if !e_explicit { e_rel = false }
+            } else if code == 91u32 {
+                xyz_rel = true
+                if !e_explicit { e_rel = true }
+            } else if code == 92u32 {
+                if line.param('X') is .Some(v) { x = v * unit_scale }
+                if line.param('Y') is .Some(v) { y = v * unit_scale }
+                if line.param('Z') is .Some(v) { z = v * unit_scale }
+                if line.param('E') is .Some(v) { e = v * unit_scale }
+            }
+        } else if letter == 'M' {
+            if code == 82u32 {
+                e_rel = false
+                e_explicit = true
+            } else if code == 83u32 {
+                e_rel = true
+                e_explicit = true
+            } else if code == 104u32 || code == 109u32 {
+                let temp: Option<f64> = match line.param('S') {
+                    .Some(s) => .Some(s),
+                    .None => line.param('R'),
+                }
+                if temp is .Some(t) {
+                    if t > max_hotend_c { max_hotend_c = t }
+                }
+            } else if code == 140u32 || code == 190u32 {
+                let temp: Option<f64> = match line.param('S') {
+                    .Some(s) => .Some(s),
+                    .None => line.param('R'),
+                }
+                if temp is .Some(t) {
+                    if t > max_bed_c { max_bed_c = t }
+                }
+            }
+        }
+    }
+
+    let used_mm: f64 = if net_filament_mm > 0.0 { net_filament_mm } else { 0.0 }
+    let diam: f64 = if filament_diameter_mm > 0.0 && filament_diameter_mm.is_finite() {
+        filament_diameter_mm
+    } else {
+        1.75
+    }
+    let radius_mm: f64 = 0.5 * diam
+    // Cross-sectional area (mm^2) * length (mm) / 1000 = volume in cm^3.
+    let volume_cm3: f64 = std.f64.PI * radius_mm * radius_mm * used_mm / 1000.0
+
+    PrintEstimate {
+        bounding_box_print: bbox,
+        travel_distance_mm: clean_zero(travel_mm),
+        extrusion_distance_mm: clean_zero(extrude_mm),
+        filament_used_mm: clean_zero(used_mm),
+        filament_volume_cm3: clean_zero(volume_cm3),
+        estimated_duration_secs: clean_zero(duration_secs),
+        layer_count: layer_zs.len(),
+        max_hotend_c: clean_zero(max_hotend_c),
+        max_bed_c: clean_zero(max_bed_c),
+        retraction_count,
+        move_count,
+        arc_count,
+    }
+}
+
+/// Serialize `PrintEstimate` (with computed filament mass at `density_g_cm3`) to RFC 8259 JSON via `std.json.Writer`.
+pub fn estimate_to_json(est: PrintEstimate, density_g_cm3: f64) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(448u64)
+    w.begin_object()
+    match est.bounding_box_print {
+        .Some(b) => {
+            w.key("bounding_box_print")
+            write_bbox_json(mut w, b)
+        },
+        .None => w.field_null("bounding_box_print"),
+    }
+    w.field_f64("travel_distance_mm", clean_zero(est.travel_distance_mm))
+    w.field_f64("extrusion_distance_mm", clean_zero(est.extrusion_distance_mm))
+    w.field_f64("filament_used_mm", clean_zero(est.filament_used_mm))
+    w.field_f64("filament_volume_cm3", clean_zero(est.filament_volume_cm3))
+    w.field_f64("filament_weight_g", clean_zero(est.filament_weight_g(density_g_cm3)))
+    w.field_f64("estimated_duration_secs", clean_zero(est.estimated_duration_secs))
+    w.field_u64("layer_count", est.layer_count)
+    w.field_f64("max_hotend_c", clean_zero(est.max_hotend_c))
+    w.field_f64("max_bed_c", clean_zero(est.max_bed_c))
+    w.field_u64("retraction_count", est.retraction_count)
+    w.field_u64("move_count", est.move_count)
+    w.field_u64("arc_count", est.arc_count)
+    w.end_object()
+    w.finish()
+}

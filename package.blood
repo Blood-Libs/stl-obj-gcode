@@ -1,0 +1,9 @@
+/// Pure Blood 3D printing & CAD codecs, mesh geometry/manifold analyzer, and G-code print estimator:
+/// Binary & ASCII STL (Stereolithography), Wavefront `.obj` & `.mtl`, and RS-274 / Marlin / Klipper / RepRap `.gcode`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "stl_obj_gcode"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

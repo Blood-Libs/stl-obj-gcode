@@ -1,0 +1,828 @@
+/// Binary & ASCII STL (Stereolithography) codec, smart Binary-vs-ASCII auto-detector,
+/// watertight manifold & printability analyzer (`std.SecureMap`-backed, `caps: []`),
+/// normal recomputation, winding inversion, and JSON stats exporter.
+namespace stl_obj_gcode
+
+/// Default anti-DoS ceiling on decoded STL triangle count (`16,777,216` triangles ~ 800 MB).
+pub const DEFAULT_MAX_STL_TRIANGLES: u64 = 16_777_216u64
+
+/// Single STL triangular facet: outward unit normal, 3 CCW vertices, and 16-bit binary attribute field.
+@derive(Eq, Show)
+pub struct Triangle {
+    pub normal: Vec3,
+    pub v0: Vec3,
+    pub v1: Vec3,
+    pub v2: Vec3,
+    pub attr_byte_count: u16,
+}
+
+/// Construct a `Triangle` with `attr_byte_count = 0`.
+@inline
+pub fn Triangle.new(normal: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Triangle {
+    Triangle { normal, v0, v1, v2, attr_byte_count: 0u16 }
+}
+
+/// Construct a `Triangle` from three vertices, automatically computing the unit right-hand normal.
+@inline
+pub fn Triangle.from_vertices(v0: Vec3, v1: Vec3, v2: Vec3) -> Triangle {
+    let n: Vec3 = v1.sub(v0).cross(v2.sub(v0)).normalize()
+    Triangle { normal: n, v0, v1, v2, attr_byte_count: 0u16 }
+}
+
+/// Compute the geometric unit normal `(v1 - v0) x (v2 - v0)` normalized.
+@inline
+pub fn Triangle.computed_normal(t: Triangle) -> Vec3 {
+    t.v1.sub(t.v0).cross(t.v2.sub(t.v0)).normalize()
+}
+
+/// Surface area `0.5 * |(v1 - v0) x (v2 - v0)|`.
+@inline
+pub fn Triangle.area(t: Triangle) -> f64 {
+    0.5 * t.v1.sub(t.v0).cross(t.v2.sub(t.v0)).len()
+}
+
+/// Signed tetrahedron volume `dot(v0, cross(v1, v2)) / 6.0` relative to the origin.
+@inline
+pub fn Triangle.signed_volume(t: Triangle) -> f64 {
+    t.v0.dot(t.v1.cross(t.v2)) / 6.0
+}
+
+/// Returns `true` if the triangle has near-zero area (`|(v1 - v0) x (v2 - v0)| <= 2 * eps`).
+@inline
+pub fn Triangle.is_degenerate(t: Triangle, eps: f64) -> bool {
+    let cross_sq: f64 = t.v1.sub(t.v0).cross(t.v2.sub(t.v0)).len_sq()
+    let thresh: f64 = 2.0 * eps
+    cross_sq <= thresh * thresh
+}
+
+/// Return a copy of `t` with reversed vertex winding (`v1` <-> `v2`) and negated normal.
+@inline
+pub fn Triangle.flipped(t: Triangle) -> Triangle {
+    Triangle {
+        normal: t.normal.neg(),
+        v0: t.v0,
+        v1: t.v2,
+        v2: t.v1,
+        attr_byte_count: t.attr_byte_count,
+    }
+}
+
+/// Detected STL encoding format.
+@derive(Copy, Eq, Show)
+pub enum StlFormat {
+    Binary,
+    Ascii,
+}
+
+/// In-memory triangle mesh matching both Binary STL (80-byte header) and ASCII STL (`solid <name>`).
+@derive(Eq, Show)
+pub struct StlMesh {
+    pub name: str,
+    pub header: [u8; 80],
+    pub triangles: Vec<Triangle>,
+}
+
+/// Build an 80-byte NUL-padded Binary STL header buffer from `name`.
+pub fn make_stl_header(name: str) -> [u8; 80] {
+    let hdr: [u8; 80] = [0u8; 80]
+    let src: [u8] = name
+    let limit: u64 = if src.len() < 80u64 { src.len() } else { 80u64 }
+    for i in 0u64..limit {
+        hdr[i] = src[i]
+    }
+    hdr
+}
+
+/// Create an empty `StlMesh` with `name` mirrored into the 80-byte header.
+pub fn StlMesh.new(name: str) -> StlMesh {
+    StlMesh {
+        header: make_stl_header(name),
+        name: name.clone(),
+        triangles: Vec.new<Triangle>(),
+    }
+}
+
+/// Create an `StlMesh` from `name` and owned `triangles`.
+pub fn StlMesh.with_triangles(name: str, move triangles: Vec<Triangle>) -> StlMesh {
+    StlMesh {
+        header: make_stl_header(name),
+        name: name.clone(),
+        triangles,
+    }
+}
+
+/// Create an `StlMesh` with an explicit 80-byte binary header.
+pub fn StlMesh.from_header(name: str, header: [u8; 80], move triangles: Vec<Triangle>) -> StlMesh {
+    StlMesh { name: name.clone(), header, triangles }
+}
+
+/// Number of triangular facets in the mesh.
+@inline
+pub fn StlMesh.triangle_count(m: StlMesh) -> u64 {
+    m.triangles.len()
+}
+
+/// True when the mesh contains zero triangles.
+@inline
+pub fn StlMesh.is_empty(m: StlMesh) -> bool {
+    m.triangles.is_empty()
+}
+
+/// Recompute every facet's normal in place from its vertex winding `(v1 - v0) x (v2 - v0)`.
+pub fn recompute_normals(mut mesh: StlMesh) {
+    let n: u64 = mesh.triangles.len()
+    for i in 0u64..n {
+        let normal: Vec3 = mesh.triangles[i].computed_normal()
+        mesh.triangles[i].normal = normal
+    }
+}
+
+/// Flip the winding order (`v1` <-> `v2`) and negate the normal of every facet in place.
+pub fn flip_winding(mut mesh: StlMesh) {
+    let n: u64 = mesh.triangles.len()
+    for i in 0u64..n {
+        mesh.triangles[i] = mesh.triangles[i].flipped()
+    }
+}
+
+/// Method alias for `recompute_normals`.
+@inline
+pub fn StlMesh.recompute_normals(mut m: StlMesh) {
+    recompute_normals(mut m)
+}
+
+/// Method alias for `flip_winding`.
+@inline
+pub fn StlMesh.flip_winding(mut m: StlMesh) {
+    flip_winding(mut m)
+}
+
+// ---------------------------------------------------------------------------
+// Smart Binary vs ASCII STL auto-detection
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `bytes` contains any NUL byte or non-printable ASCII control byte
+/// (excluding `\t`, `\n`, `\r`), which never occurs in valid ASCII STL.
+priv fn contains_binary_bytes(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0u8 || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r') || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `bytes` contains the ASCII keyword `facet` or `endsolid` (case-insensitive)
+/// bounded by whitespace or start/end of buffer.
+priv fn has_ascii_stl_keywords(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        if i > start {
+            let word: [u8] = bytes[start..i]
+            if eq_ascii_ci(word, b"facet") || eq_ascii_ci(word, b"endsolid") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Detect whether `bytes` encodes a Binary STL or ASCII STL file.
+///
+/// Correctly handles the notorious STL pitfall where a Binary STL's 80-byte header begins with
+/// `"solid "` (e.g. `"solid BinaryCube..."`) by checking the exact binary byte-size invariant
+/// `bytes.len() == 84 + 50 * u32_le(bytes[80..84])` and inspecting for binary/NUL bytes and
+/// ASCII STL keywords before choosing ASCII.
+pub fn detect_stl_format(bytes: [u8]) -> StlFormat {
+    let n: u64 = bytes.len()
+    if n >= STL_BINARY_HEADER_SIZE {
+        let tri_count: u64 = std.bytes.load_u32_le(bytes, 80u64).to_u64()
+        let expected: u64 = STL_BINARY_HEADER_SIZE + tri_count * STL_BINARY_TRIANGLE_SIZE
+        if n == expected {
+            // Exact binary length match. Unless the entire payload is pure printable ASCII
+            // starting with "solid" AND containing ASCII STL keywords ("facet"/"endsolid"),
+            // treat it as Binary STL (even if the 80-byte header begins with "solid ").
+            if contains_binary_bytes(bytes) {
+                return .Binary
+            }
+            let ws: u64 = 0u64
+            while ws < n && is_ascii_ws(bytes[ws]) {
+                ws += 1u64
+            }
+            if starts_with_ascii_ci(bytes[ws..n], b"solid") && has_ascii_stl_keywords(bytes[ws..n]) {
+                return .Ascii
+            }
+            return .Binary
+        }
+    }
+    // Length does not match Binary STL. Check if it starts with ASCII "solid" (with optional leading ws)
+    // and contains no NUL bytes.
+    if !contains_binary_bytes(bytes) {
+        let ws: u64 = 0u64
+        while ws < n && is_ascii_ws(bytes[ws]) {
+            ws += 1u64
+        }
+        if starts_with_ascii_ci(bytes[ws..n], b"solid") {
+            let after: u64 = ws + 5u64
+            if after == n || is_ascii_ws(bytes[after]) {
+                return .Ascii
+            }
+        }
+    }
+    .Binary
+}
+
+/// Auto-detect Binary vs ASCII STL and decode into an `StlMesh`.
+pub fn parse_stl(bytes: [u8]) -> StlMesh fails { CadError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    match detect_stl_format(bytes) {
+        .Binary => parse_stl_binary(bytes)?,
+        .Ascii => {
+            let text: str = bytes_to_str_checked(bytes, 0u64)?
+            parse_stl_ascii(text)?
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary STL Decoder & Encoder
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn read_f32_le_finite(bytes: [u8], at: u64, rec_idx: u64) -> f64 fails { CadError } {
+    let bits: u32 = std.bytes.load_u32_le(bytes, at)
+    let v: f64 = std.f32.from_bits(bits).to_f64()
+    if !v.is_finite() {
+        fail CadError.NonFiniteNumber { line: rec_idx }
+    }
+    clean_zero(v)
+}
+
+@inline
+priv fn read_vec3_f32_le(bytes: [u8], at: u64, rec_idx: u64) -> Vec3 fails { CadError } {
+    let x: f64 = read_f32_le_finite(bytes, at, rec_idx)?
+    let y: f64 = read_f32_le_finite(bytes, at + 4u64, rec_idx)?
+    let z: f64 = read_f32_le_finite(bytes, at + 8u64, rec_idx)?
+    Vec3 { x, y, z }
+}
+
+/// Parse a Binary STL byte buffer into an `StlMesh` using `DEFAULT_MAX_STL_TRIANGLES`.
+pub fn parse_stl_binary(bytes: [u8]) -> StlMesh fails { CadError } {
+    parse_stl_binary_with_limit(bytes, DEFAULT_MAX_STL_TRIANGLES)?
+}
+
+/// Parse a Binary STL byte buffer with an explicit anti-DoS `max_triangles` ceiling.
+pub fn parse_stl_binary_with_limit(bytes: [u8], max_triangles: u64) -> StlMesh fails { CadError } {
+    let (hdr_slice, tri_count_u32) = peek_stl_binary_header_bytes(bytes)?
+    let tri_count: u64 = tri_count_u32.to_u64()
+    if tri_count > max_triangles {
+        fail CadError.TooManyElements { count: tri_count, limit: max_triangles }
+    }
+    let header: [u8; 80] = [0u8; 80]
+    for i in 0u64..80u64 {
+        header[i] = bytes[i]
+    }
+    let name: str = if hdr_slice.len() == 0u64 {
+        ""
+    } else if std.bytes.is_valid_utf8(hdr_slice) {
+        bytes_to_str_checked(hdr_slice, 0u64)?
+    } else {
+        std.text.from_utf8_lossy(hdr_slice)
+    }
+    let triangles: Vec<Triangle> = Vec.with_capacity<Triangle>(tri_count)
+    let off: u64 = STL_BINARY_HEADER_SIZE
+    for i in 0u64..tri_count {
+        let normal: Vec3 = read_vec3_f32_le(bytes, off, i)?
+        let v0: Vec3 = read_vec3_f32_le(bytes, off + 12u64, i)?
+        let v1: Vec3 = read_vec3_f32_le(bytes, off + 24u64, i)?
+        let v2: Vec3 = read_vec3_f32_le(bytes, off + 36u64, i)?
+        let attr_byte_count: u16 = std.bytes.load_u16_le(bytes, off + 48u64)
+        triangles.push(Triangle { normal, v0, v1, v2, attr_byte_count })
+        off += STL_BINARY_TRIANGLE_SIZE
+    }
+    StlMesh { name, header, triangles }
+}
+
+@inline
+priv fn push_vec3_f32_le(mut out: std.bytes.Bytes, v: Vec3, rec_idx: u64) fails { CadError } {
+    if !v.is_finite() {
+        fail CadError.NonFiniteNumber { line: rec_idx }
+    }
+    out.push_u32_le(clean_zero(v.x).to_f32().to_bits())
+    out.push_u32_le(clean_zero(v.y).to_f32().to_bits())
+    out.push_u32_le(clean_zero(v.z).to_f32().to_bits())
+}
+
+priv fn header_is_all_zero(hdr: [u8; 80]) -> bool {
+    for i in 0u64..80u64 {
+        if hdr[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Encode an `StlMesh` to exact Binary STL wire format (`84 + 50 * triangles.len()` bytes).
+///
+/// Preserves `mesh.header` byte-for-byte when non-zero; if `mesh.header` is all zeroes and
+/// `mesh.name` is non-empty, writes `mesh.name` (truncated to 80 bytes, NUL-padded) as header.
+pub fn encode_stl_binary(mesh: StlMesh) -> Vec<u8> fails { CadError } {
+    let count: u64 = mesh.triangles.len()
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    if count > max_u32 {
+        fail CadError.TooManyElements { count, limit: max_u32 }
+    }
+    let total_bytes: u64 = STL_BINARY_HEADER_SIZE + count * STL_BINARY_TRIANGLE_SIZE
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let hdr: [u8; 80] = if header_is_all_zero(mesh.header) && !mesh.name.is_empty() {
+        make_stl_header(mesh.name)
+    } else {
+        mesh.header
+    }
+    for i in 0u64..80u64 {
+        out.push_byte(hdr[i])
+    }
+    out.push_u32_le(count.to_u32())
+    for i in 0u64..count {
+        let t: view Triangle = mesh.triangles[i]
+        push_vec3_f32_le(mut out, t.normal, i)?
+        push_vec3_f32_le(mut out, t.v0, i)?
+        push_vec3_f32_le(mut out, t.v1, i)?
+        push_vec3_f32_le(mut out, t.v2, i)?
+        out.push_u16_le(t.attr_byte_count)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// ASCII STL Parser & Encoder
+// ---------------------------------------------------------------------------
+
+/// Scan the next whitespace-delimited token slice on a single line `[pos..end)`.
+priv fn next_line_token(line: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let n: u64 = line.len()
+    while pos < n && is_horiz_ws(line[pos]) {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+    let start: u64 = pos
+    while pos < n && !is_horiz_ws(line[pos]) {
+        pos += 1u64
+    }
+    .Some((start, pos))
+}
+
+priv fn parse_three_floats_on_line(line: [u8], mut pos: u64, line_no: u64) -> Vec3 fails { CadError } {
+    let .Some((s0, e0)) = next_line_token(line, mut pos) else {
+        fail CadError.InvalidStlSyntax { line: line_no }
+    }
+    let .Some((s1, e1)) = next_line_token(line, mut pos) else {
+        fail CadError.InvalidStlSyntax { line: line_no }
+    }
+    let .Some((s2, e2)) = next_line_token(line, mut pos) else {
+        fail CadError.InvalidStlSyntax { line: line_no }
+    }
+    if next_line_token(line, mut pos).is_some() {
+        fail CadError.InvalidStlSyntax { line: line_no }
+    }
+    let x: f64 = parse_finite_f64_bytes(line[s0..e0], line_no)?
+    let y: f64 = parse_finite_f64_bytes(line[s1..e1], line_no)?
+    let z: f64 = parse_finite_f64_bytes(line[s2..e2], line_no)?
+    Vec3 { x, y, z }
+}
+
+/// Parser state machine for strict ASCII STL decoding.
+@derive(Copy, Eq)
+priv enum AsciiStlState {
+    ExpectSolid,
+    ExpectFacetOrEndSolid,
+    ExpectOuterLoop,
+    ExpectVertex0,
+    ExpectVertex1,
+    ExpectVertex2,
+    ExpectEndLoop,
+    ExpectEndFacet,
+    Done,
+}
+
+/// Parse an ASCII STL string into an `StlMesh`.
+pub fn parse_stl_ascii(src: str) -> StlMesh fails { CadError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    let state: AsciiStlState = .ExpectSolid
+    let solid_name: str = ""
+    let triangles: Vec<Triangle> = Vec.new<Triangle>()
+    let cur_normal: Vec3 = Vec3.zero()
+    let cur_v0: Vec3 = Vec3.zero()
+    let cur_v1: Vec3 = Vec3.zero()
+    let cur_v2: Vec3 = Vec3.zero()
+
+    let idx: u64 = 0u64
+    let line_no: u64 = 0u64
+    while idx < n {
+        line_no += 1u64
+        let line_start: u64 = idx
+        while idx < n && bytes[idx] != '\n' {
+            idx += 1u64
+        }
+        let line_end: u64 = if idx > line_start && bytes[idx - 1u64] == '\r' {
+            idx - 1u64
+        } else {
+            idx
+        }
+        if idx < n && bytes[idx] == '\n' {
+            idx += 1u64
+        }
+        let line: [u8] = bytes[line_start..line_end]
+        let pos: u64 = 0u64
+        let .Some((t0s, t0e)) = next_line_token(line, mut pos) else {
+            continue
+        }
+        let kw: [u8] = line[t0s..t0e]
+        match state {
+            .ExpectSolid => {
+                if !eq_ascii_ci(kw, b"solid") {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                while pos < line.len() && is_horiz_ws(line[pos]) {
+                    pos += 1u64
+                }
+                let name_end: u64 = line.len()
+                while name_end > pos && is_horiz_ws(line[name_end - 1u64]) {
+                    name_end -= 1u64
+                }
+                solid_name = bytes_to_str_checked(line[pos..name_end], line_start + pos)?
+                state = .ExpectFacetOrEndSolid
+            },
+            .ExpectFacetOrEndSolid => {
+                if eq_ascii_ci(kw, b"endsolid") {
+                    state = .Done
+                } else if eq_ascii_ci(kw, b"facet") {
+                    let .Some((t1s, t1e)) = next_line_token(line, mut pos) else {
+                        fail CadError.InvalidStlSyntax { line: line_no }
+                    }
+                    if !eq_ascii_ci(line[t1s..t1e], b"normal") {
+                        fail CadError.InvalidStlSyntax { line: line_no }
+                    }
+                    cur_normal = parse_three_floats_on_line(line, mut pos, line_no)?
+                    state = .ExpectOuterLoop
+                } else {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+            },
+            .ExpectOuterLoop => {
+                if !eq_ascii_ci(kw, b"outer") {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                let .Some((t1s, t1e)) = next_line_token(line, mut pos) else {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                if !eq_ascii_ci(line[t1s..t1e], b"loop") || next_line_token(line, mut pos).is_some() {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                state = .ExpectVertex0
+            },
+            .ExpectVertex0 => {
+                if !eq_ascii_ci(kw, b"vertex") {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                cur_v0 = parse_three_floats_on_line(line, mut pos, line_no)?
+                state = .ExpectVertex1
+            },
+            .ExpectVertex1 => {
+                if !eq_ascii_ci(kw, b"vertex") {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                cur_v1 = parse_three_floats_on_line(line, mut pos, line_no)?
+                state = .ExpectVertex2
+            },
+            .ExpectVertex2 => {
+                if !eq_ascii_ci(kw, b"vertex") {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                cur_v2 = parse_three_floats_on_line(line, mut pos, line_no)?
+                state = .ExpectEndLoop
+            },
+            .ExpectEndLoop => {
+                if !eq_ascii_ci(kw, b"endloop") || next_line_token(line, mut pos).is_some() {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                state = .ExpectEndFacet
+            },
+            .ExpectEndFacet => {
+                if !eq_ascii_ci(kw, b"endfacet") || next_line_token(line, mut pos).is_some() {
+                    fail CadError.InvalidStlSyntax { line: line_no }
+                }
+                triangles.push(Triangle {
+                    normal: cur_normal,
+                    v0: cur_v0,
+                    v1: cur_v1,
+                    v2: cur_v2,
+                    attr_byte_count: 0u16,
+                })
+                state = .ExpectFacetOrEndSolid
+            },
+            .Done => {
+                fail CadError.InvalidStlSyntax { line: line_no }
+            },
+        }
+    }
+
+    if state != .Done {
+        fail CadError.InvalidStlSyntax { line: if line_no == 0u64 { 1u64 } else { line_no } }
+    }
+    StlMesh {
+        header: make_stl_header(solid_name),
+        name: solid_name,
+        triangles,
+    }
+}
+
+priv fn push_stl_vec3(mut out: std.text.Builder, v: Vec3) {
+    push_f64_clean(mut out, v.x)
+    out.push_byte(' ')
+    push_f64_clean(mut out, v.y)
+    out.push_byte(' ')
+    push_f64_clean(mut out, v.z)
+}
+
+priv fn push_sanitized_solid_name(mut out: std.text.Builder, name: str) {
+    let bytes: [u8] = name
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b != '\r' && b != '\n' && b != 0u8 && b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Encode an `StlMesh` to standard ASCII STL format.
+pub fn encode_stl_ascii(mesh: StlMesh) -> str {
+    let est: u64 = 64u64 + mesh.triangles.len() * 192u64
+    let out: std.text.Builder = std.text.Builder.with_capacity(est)
+    out.push_str("solid")
+    if !mesh.name.is_empty() {
+        out.push_byte(' ')
+        push_sanitized_solid_name(mut out, mesh.name)
+    }
+    out.push_byte('\n')
+
+    for i in 0u64..mesh.triangles.len() {
+        let t: view Triangle = mesh.triangles[i]
+        out.push_str("  facet normal ")
+        push_stl_vec3(mut out, t.normal)
+        out.push_str("\n    outer loop\n      vertex ")
+        push_stl_vec3(mut out, t.v0)
+        out.push_str("\n      vertex ")
+        push_stl_vec3(mut out, t.v1)
+        out.push_str("\n      vertex ")
+        push_stl_vec3(mut out, t.v2)
+        out.push_str("\n    endloop\n  endfacet\n")
+    }
+
+    out.push_str("endsolid")
+    if !mesh.name.is_empty() {
+        out.push_byte(' ')
+        push_sanitized_solid_name(mut out, mesh.name)
+    }
+    out.push_byte('\n')
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Geometric & Watertight Manifold Printability Analyzer (deterministic SecureMap)
+// ---------------------------------------------------------------------------
+
+/// Quantized 3D lattice vertex used for deterministic edge welding in manifold analysis.
+@derive(Copy, Eq, Show)
+priv struct QuantVertex {
+    priv x: i64,
+    priv y: i64,
+    priv z: i64,
+}
+
+/// Quantized directed half-edge `a -> b`.
+@derive(Copy, Eq, Show)
+priv struct DirectedEdge {
+    priv a: QuantVertex,
+    priv b: QuantVertex,
+}
+
+@inline @overflow(wrap)
+priv fn store_u64_le_48(mut dst: [u8; 48], at: u64, v: u64) requires at + 8u64 <= 48u64 {
+    dst[at] = (v & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 6u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[at + 7u64] = ((v >> 56u64) & 0xFFu64).to_u8()
+}
+
+impl std.SipHash for DirectedEdge {
+    fn sip_hash(e: Self, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 48] = [0u8; 48]
+        store_u64_le_48(mut buf, 0u64, e.a.x.to_u64())
+        store_u64_le_48(mut buf, 8u64, e.a.y.to_u64())
+        store_u64_le_48(mut buf, 16u64, e.a.z.to_u64())
+        store_u64_le_48(mut buf, 24u64, e.b.x.to_u64())
+        store_u64_le_48(mut buf, 32u64, e.b.y.to_u64())
+        store_u64_le_48(mut buf, 40u64, e.b.z.to_u64())
+        key.hash13(buf[0u64..48u64])
+    }
+}
+
+/// Deterministic SipHash-1-3 key for manifold edge hashing (zero capabilities, `caps: []`).
+priv fn manifold_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x53u8, 0x54u8, 0x4Cu8, 0x33u8, 0x44u8, 0x4Du8, 0x41u8, 0x4Eu8,
+        0x49u8, 0x46u8, 0x4Fu8, 0x4Cu8, 0x44u8, 0x38u8, 0x38u8, 0x01u8,
+    ])
+}
+
+@inline
+priv fn quantize_vertex(v: Vec3, inv_tol: f64) -> QuantVertex {
+    QuantVertex {
+        x: (v.x * inv_tol).round().to_i64(),
+        y: (v.y * inv_tol).round().to_i64(),
+        z: (v.z * inv_tol).round().to_i64(),
+    }
+}
+
+priv fn bump_edge_count(mut edges: std.SecureMap<DirectedEdge, u64>, edge: DirectedEdge) {
+    let prev: u64 = edges.get_cloned(edge) ?? 0u64
+    edges.insert(edge, prev + 1u64)
+}
+
+/// Geometric measurements and watertight 2-manifold printability diagnostics for an `StlMesh`.
+@derive(Eq, Show)
+pub struct MeshStats {
+    pub triangle_count: u64,
+    pub bounding_box: Option<BoundingBox3>,
+    pub surface_area: f64,
+    pub signed_volume: f64,
+    pub degenerate_triangle_count: u64,
+    pub unique_directed_edges: u64,
+    pub boundary_edges: u64,
+    pub non_manifold_edges: u64,
+    pub inverted_winding_edges: u64,
+}
+
+/// Returns `true` iff the mesh is non-empty, has zero degenerate triangles, zero open boundary
+/// edges, and zero non-manifold / inverted-winding edges (every directed edge `a -> b` appears
+/// exactly once and has exactly one opposite half-edge `b -> a`).
+@inline
+pub fn MeshStats.is_watertight_manifold(s: MeshStats) -> bool {
+    s.triangle_count > 0u64
+        && s.degenerate_triangle_count == 0u64
+        && s.boundary_edges == 0u64
+        && s.non_manifold_edges == 0u64
+        && s.inverted_winding_edges == 0u64
+}
+
+/// Absolute enclosed volume `|signed_volume|`.
+@inline
+pub fn MeshStats.abs_volume(s: MeshStats) -> f64 {
+    s.signed_volume.abs()
+}
+
+/// Analyze mesh geometry and watertight 2-manifold integrity using `DEFAULT_WELD_TOLERANCE` (`1e-5`).
+pub fn analyze_mesh(mesh: StlMesh) -> MeshStats {
+    analyze_mesh_with_tolerance(mesh, DEFAULT_WELD_TOLERANCE)
+}
+
+/// Analyze mesh geometry and watertight 2-manifold integrity with a custom vertex welding tolerance.
+pub fn analyze_mesh_with_tolerance(mesh: StlMesh, weld_tol: f64) -> MeshStats {
+    let n: u64 = mesh.triangles.len()
+    if n == 0u64 {
+        return MeshStats {
+            triangle_count: 0u64,
+            bounding_box: .None,
+            surface_area: 0.0,
+            signed_volume: 0.0,
+            degenerate_triangle_count: 0u64,
+            unique_directed_edges: 0u64,
+            boundary_edges: 0u64,
+            non_manifold_edges: 0u64,
+            inverted_winding_edges: 0u64,
+        }
+    }
+
+    let tol: f64 = if weld_tol > 0.0 && weld_tol.is_finite() { weld_tol } else { DEFAULT_WELD_TOLERANCE }
+    let inv_tol: f64 = 1.0 / tol
+    let area_eps: f64 = tol * tol * 1e-6
+
+    let bbox: BoundingBox3 = BoundingBox3.from_point(mesh.triangles[0u64].v0)
+    let surface_area: f64 = 0.0
+    let signed_volume: f64 = 0.0
+    let degenerate_count: u64 = 0u64
+    let edges: std.SecureMap<DirectedEdge, u64> = std.SecureMap.with_key_and_capacity<DirectedEdge, u64>(
+        manifold_sip_key(),
+        n * 3u64,
+    )
+
+    for i in 0u64..n {
+        let t: view Triangle = mesh.triangles[i]
+        bbox.expand(t.v0)
+        bbox.expand(t.v1)
+        bbox.expand(t.v2)
+
+        let e1: Vec3 = t.v1.sub(t.v0)
+        let e2: Vec3 = t.v2.sub(t.v0)
+        let c: Vec3 = e1.cross(e2)
+        let cross_sq: f64 = c.len_sq()
+        surface_area += 0.5 * cross_sq.sqrt()
+        signed_volume += t.v0.dot(t.v1.cross(t.v2)) / 6.0
+
+        let q0: QuantVertex = quantize_vertex(t.v0, inv_tol)
+        let q1: QuantVertex = quantize_vertex(t.v1, inv_tol)
+        let q2: QuantVertex = quantize_vertex(t.v2, inv_tol)
+
+        let is_deg: bool = cross_sq <= area_eps || q0 == q1 || q1 == q2 || q2 == q0
+        if is_deg {
+            degenerate_count += 1u64
+        } else {
+            bump_edge_count(mut edges, DirectedEdge { a: q0, b: q1 })
+            bump_edge_count(mut edges, DirectedEdge { a: q1, b: q2 })
+            bump_edge_count(mut edges, DirectedEdge { a: q2, b: q0 })
+        }
+    }
+
+    let unique_directed_edges: u64 = edges.len()
+    let boundary_edges: u64 = 0u64
+    let non_manifold_edges: u64 = 0u64
+    let inverted_winding_edges: u64 = 0u64
+
+    let keys: [DirectedEdge] = edges.keys_view()
+    let vals: [u64] = edges.values_view()
+    for i in 0u64..keys.len() {
+        let edge: DirectedEdge = keys[i]
+        let count: u64 = vals[i]
+        let rev: DirectedEdge = DirectedEdge { a: edge.b, b: edge.a }
+        let rev_count: u64 = edges.get_cloned(rev) ?? 0u64
+
+        if count > 1u64 {
+            non_manifold_edges += 1u64
+            inverted_winding_edges += 1u64
+        } else if rev_count > 1u64 {
+            non_manifold_edges += 1u64
+        }
+        if rev_count == 0u64 {
+            boundary_edges += 1u64
+        }
+    }
+
+    MeshStats {
+        triangle_count: n,
+        bounding_box: .Some(bbox),
+        surface_area: clean_zero(surface_area),
+        signed_volume: clean_zero(signed_volume),
+        degenerate_triangle_count: degenerate_count,
+        unique_directed_edges,
+        boundary_edges,
+        non_manifold_edges,
+        inverted_winding_edges,
+    }
+}
+
+/// Serialize `MeshStats` to RFC 8259 JSON via `std.json.Writer`.
+pub fn stats_to_json(stats: MeshStats) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_u64("triangle_count", stats.triangle_count)
+    match stats.bounding_box {
+        .Some(b) => {
+            w.key("bounding_box")
+            write_bbox_json(mut w, b)
+        },
+        .None => w.field_null("bounding_box"),
+    }
+    w.field_f64("surface_area", clean_zero(stats.surface_area))
+    w.field_f64("signed_volume", clean_zero(stats.signed_volume))
+    w.field_f64("abs_volume", clean_zero(stats.abs_volume()))
+    w.field_u64("degenerate_triangle_count", stats.degenerate_triangle_count)
+    w.field_u64("unique_directed_edges", stats.unique_directed_edges)
+    w.field_u64("boundary_edges", stats.boundary_edges)
+    w.field_u64("non_manifold_edges", stats.non_manifold_edges)
+    w.field_u64("inverted_winding_edges", stats.inverted_winding_edges)
+    w.field_bool("is_watertight_manifold", stats.is_watertight_manifold())
+    w.end_object()
+    w.finish()
+}

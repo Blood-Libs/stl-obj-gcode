@@ -1,0 +1,268 @@
+/// Unit & integration tests for Wavefront `.obj` & `.mtl` parsers, formatters,
+/// negative relative indexing, n-gon fan triangulation, and `obj_to_stl` manifold analysis.
+namespace stl_obj_gcode
+
+priv fn approx_obj(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "obj: 10x10x10 mm quad cube converts via obj_to_stl to watertight 12-tri mesh (vol=1000, area=600)" {
+    let obj_src: str = """
+# 10x10x10 mm cube modeled with 6 quad faces
+mtllib materials.mtl
+o Cube10mm
+g main_body
+usemtl PLA_Blue
+s off
+v 0 0 0
+v 10 0 0
+v 10 10 0
+v 0 10 0
+v 0 0 10
+v 10 0 10
+v 10 10 10
+v 0 10 10
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 -1
+vn 0 0 1
+vn 0 -1 0
+vn 0 1 0
+vn -1 0 0
+vn 1 0 0
+f 1/1/1 4/4/1 3/3/1 2/2/1
+f 5/1/2 6/2/2 7/3/2 8/4/2
+f 1/1/3 2/2/3 6/3/3 5/4/3
+f 4/1/4 8/2/4 7/3/4 3/4/4
+f 1/1/5 5/2/5 8/3/5 4/4/5
+f 2/1/6 3/2/6 7/3/6 6/4/6
+"""
+    let scene: ObjScene = parse_obj(obj_src)?
+    assert scene.positions.len() == 8u64
+    assert scene.texcoords.len() == 4u64
+    assert scene.normals.len() == 6u64
+    assert scene.faces.len() == 6u64
+    assert scene.objects.len() == 1u64 && scene.objects[0u64] == "Cube10mm"
+    assert scene.groups.len() == 1u64 && scene.groups[0u64] == "main_body"
+    assert scene.mtllibs.len() == 1u64 && scene.mtllibs[0u64] == "materials.mtl"
+    assert scene.materials_used.len() == 1u64 && scene.materials_used[0u64] == "PLA_Blue"
+
+    // Bridge directly to STL (fan-triangulating 6 quads -> 12 triangles)
+    let stl: StlMesh = scene.to_stl_mesh()?
+    assert stl.name == "Cube10mm"
+    assert stl.triangle_count() == 12u64
+    let stats: MeshStats = analyze_mesh(stl)
+    assert stats.is_watertight_manifold()
+    assert approx_obj(stats.surface_area, 600.0, 1e-9)
+    assert approx_obj(stats.signed_volume, 1000.0, 1e-9)
+    assert stats.boundary_edges == 0u64
+    assert stats.non_manifold_edges == 0u64
+
+    // Format and re-parse lossless round-trip
+    let formatted: str = format_obj(scene)
+    let reparsed: ObjScene = parse_obj(formatted)?
+    assert reparsed.positions == scene.positions
+    assert reparsed.texcoords == scene.texcoords
+    assert reparsed.normals == scene.normals
+    assert reparsed.faces == scene.faces
+    assert reparsed.mtllibs == scene.mtllibs
+}
+
+test "obj: negative relative indices, all 4 face formats, n-gon pentagon, and backslash continuations" {
+    let obj_src: str = """
+o MultiFormat
+v 0 0 0
+v 2 0 0
+v 3 2 0
+v 1 3 0
+v -1 2 0
+vt 0.0 0.0
+vt 0.5 0.5
+vn 0 0 1
+# Pentagon using negative relative indices (-5..-1) and backslash continuation
+s 1
+f -5/1/1 -4/-1/-1 \\
+  -3//1 -2/2 -1
+# Second block appends 3 more vertices and references them with -3 -2 -1
+g second_part
+usemtl MatteBlack
+v 0 0 5 1.0
+v 4 0 5
+v 0 3 5
+f -3 -2 -1
+"""
+    let scene: ObjScene = parse_obj(obj_src)?
+    assert scene.positions.len() == 8u64
+    assert scene.faces.len() == 2u64
+
+    // First face is a pentagon with mixed v/vt/vn, v//vn, v/vt, and bare v
+    let f0: view ObjFace = scene.faces[0u64]
+    assert f0.vertices.len() == 5u64
+    assert f0.smoothing_group == 1u32
+    assert f0.vertices[0u64] == FaceVertex { position: 0u64, texcoord: .Some(0u64), normal: .Some(0u64) }
+    assert f0.vertices[1u64] == FaceVertex { position: 1u64, texcoord: .Some(1u64), normal: .Some(0u64) }
+    assert f0.vertices[2u64] == FaceVertex { position: 2u64, texcoord: .None, normal: .Some(0u64) }
+    assert f0.vertices[3u64] == FaceVertex { position: 3u64, texcoord: .Some(1u64), normal: .None }
+    assert f0.vertices[4u64] == FaceVertex { position: 4u64, texcoord: .None, normal: .None }
+
+    // Second face resolves -3, -2, -1 to positions 5, 6, 7
+    let f1: view ObjFace = scene.faces[1u64]
+    assert f1.vertices.len() == 3u64
+    assert f1.group == .Some("second_part")
+    assert f1.material == .Some("MatteBlack")
+    assert f1.vertices[0u64].position == 5u64
+    assert f1.vertices[1u64].position == 6u64
+    assert f1.vertices[2u64].position == 7u64
+
+    // Pentagon -> 3 triangles + second triangle -> 4 triangles total
+    let stl: StlMesh = obj_to_stl(scene)?
+    assert stl.triangle_count() == 4u64
+    // Second triangle is right triangle (4 x 3 / 2 = 6.0 area)
+    assert approx_obj(stl.triangles[3u64].area(), 6.0, 1e-12)
+}
+
+test "mtl: full Material Template Library parsing, lookup, opacity, and lossless round-trip" {
+    let mtl_src: str = """
+# 3D Printing Materials Library
+newmtl PLA_Orange
+Ka 0.2 0.1 0.05
+Kd 0.95 0.35 0.05
+Ks 0.5 0.5 0.5
+Ke 0.0 0.0 0.0
+Ns 128.5
+Ni 1.46
+d 1.0
+illum 2
+map_Ka textures/pla_ao.png
+map_Kd textures/pla_orange.png
+map_Ks textures/pla_spec.png
+map_Bump textures/layer_lines_bump.png
+map_d textures/alpha_mask.png
+
+newmtl Clear_PETG
+Ka 0.1
+Kd 0.85 0.92 0.98
+Tr 0.75
+Ni 1.57
+illum 4
+bump textures/micro_grain.png
+"""
+    let lib: MtlLibrary = parse_mtl(mtl_src)?
+    assert lib.len() == 2u64
+
+    let .Some(pla) = lib.find("PLA_Orange") else { assert false; return }
+    assert pla.ka == .Some(Vec3.new(0.2, 0.1, 0.05))
+    assert pla.kd == .Some(Vec3.new(0.95, 0.35, 0.05))
+    assert pla.ks == .Some(Vec3.new(0.5, 0.5, 0.5))
+    assert pla.ke == .Some(Vec3.new(0.0, 0.0, 0.0))
+    assert pla.ns == .Some(128.5)
+    assert pla.ni == .Some(1.46)
+    assert pla.d == .Some(1.0)
+    assert approx_obj(pla.opacity(), 1.0, 1e-12)
+    assert pla.illum == .Some(2u8)
+    assert pla.map_kd == .Some("textures/pla_orange.png")
+    assert pla.map_bump == .Some("textures/layer_lines_bump.png")
+    assert pla.map_ks == .Some("textures/pla_spec.png")
+    assert pla.map_ka == .Some("textures/pla_ao.png")
+    assert pla.map_d == .Some("textures/alpha_mask.png")
+
+    let .Some(petg) = lib.find("Clear_PETG") else { assert false; return }
+    // Grayscale Ka 0.1 broadcasts to (0.1, 0.1, 0.1)
+    assert petg.ka == .Some(Vec3.new(0.1, 0.1, 0.1))
+    assert petg.tr == .Some(0.75)
+    assert approx_obj(petg.opacity(), 0.25, 1e-12)
+    assert petg.illum == .Some(4u8)
+    assert petg.map_bump == .Some("textures/micro_grain.png")
+    assert lib.find("NonExistent").is_none()
+
+    // Format and re-parse exact equality
+    let formatted: str = format_mtl(lib)
+    let reparsed: MtlLibrary = parse_mtl(formatted)?
+    assert reparsed == lib
+}
+
+test "obj & mtl: strict rejection of invalid indices, degenerate faces, and malformed directives" {
+    // 0 index is forbidden
+    let e_zero: Result<ObjScene, CadError> = try parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n")
+    assert e_zero == .Err(CadError.InvalidObjIndex { line: 4u64 })
+
+    // Out-of-bounds positive index
+    let e_oob: Result<ObjScene, CadError> = try parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n")
+    assert e_oob == .Err(CadError.InvalidObjIndex { line: 4u64 })
+
+    // Out-of-bounds negative relative index
+    let e_neg: Result<ObjScene, CadError> = try parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -1 -2 -4\n")
+    assert e_neg == .Err(CadError.InvalidObjIndex { line: 4u64 })
+
+    // Fewer than 3 vertices in a face
+    let e_two: Result<ObjScene, CadError> = try parse_obj("v 0 0 0\nv 1 0 0\nf 1 2\n")
+    assert e_two == .Err(CadError.InvalidObjSyntax { line: 3u64 })
+
+    // MTL attribute before any newmtl
+    let e_mtl: Result<MtlLibrary, CadError> = try parse_mtl("Kd 1 0 0\n")
+    assert e_mtl == .Err(CadError.InvalidMtlSyntax { line: 1u64 })
+
+    // MTL illum out of range (>10)
+    let e_illum: Result<MtlLibrary, CadError> = try parse_mtl("newmtl bad\nillum 11\n")
+    assert e_illum == .Err(CadError.InvalidMtlSyntax { line: 2u64 })
+}
+
+test "obj & mtl: homogeneous w, vertex colors, vt 1D/3D, multi-material switches, d -halo, and OBJ->STL->BinSTL pipeline" {
+    let obj_src: str = """
+mtllib palette.mtl
+o Widget
+g top_cap
+usemtl MatA
+s 1
+v 0 0 0 2.0
+v 20 0 0 2.0
+v 20 20 0 2.0
+v 0 20 0 2.0
+v 0 0 10 1.0 0.5 0.25
+v 10 0 10 1.0 0.5 0.25
+v 10 10 10 1.0 0.5 0.25
+v 0 10 10 1.0 0.5 0.25
+vt 0.5
+vt 0.25 0.75 0.0
+f 1/1 4/2 3/2 2/1
+g sides
+usemtl MatB
+s 2
+f 5 6 7 8
+f 1 2 6 5
+f 4 8 7 3
+f 1 5 8 4
+f 2 3 7 6
+"""
+    let scene: ObjScene = parse_obj(obj_src)?
+    // Homogeneous w=2.0 divided (20,20,0)/2 = (10,10,0), forming an exact 10x10x10 cube!
+    assert scene.positions[1u64] == Vec3.new(10.0, 0.0, 0.0)
+    assert scene.positions[2u64] == Vec3.new(10.0, 10.0, 0.0)
+    assert scene.texcoords[0u64] == Vec2.new(0.5, 0.0)
+    assert scene.texcoords[1u64] == Vec2.new(0.25, 0.75)
+    assert scene.faces[0u64].material == .Some("MatA")
+    assert scene.faces[0u64].smoothing_group == 1u32
+    assert scene.faces[1u64].material == .Some("MatB")
+    assert scene.faces[1u64].smoothing_group == 2u32
+
+    // Full end-to-end pipeline: OBJ -> STL -> Binary STL -> Auto-Detect -> Manifold Analysis -> JSON
+    let stl: StlMesh = obj_to_stl(scene)?
+    let bin: Vec<u8> = encode_stl_binary(stl)?
+    let (hname, hcnt) = peek_stl_binary_header(bin.view_of())?
+    assert hname == "Widget" && hcnt == 12u32
+    let reparsed_stl: StlMesh = parse_stl(bin.view_of())?
+    let stats: MeshStats = analyze_mesh(reparsed_stl)
+    assert stats.is_watertight_manifold()
+    assert approx_obj(stats.signed_volume, 1000.0, 1e-4)
+    assert approx_obj(stats.surface_area, 600.0, 1e-4)
+    assert std.json.Value.parse(stats_to_json(stats))?.is_object()
+
+    // MTL with `d -halo` and ignored PBR extensions (`Pr`, `Pm`)
+    let mtl_ext: str = "newmtl Glass\nd -halo 0.35\nPr 0.1\nPm 0.0\nNi 1.52\n"
+    let lib: MtlLibrary = parse_mtl(mtl_ext)?
+    let .Some(g) = lib.find("Glass") else { assert false; return }
+    assert approx_obj(g.opacity(), 0.35, 1e-12)
+    assert g.ni == .Some(1.52)
+}

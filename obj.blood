@@ -1,0 +1,884 @@
+/// Wavefront `.obj` geometry and `.mtl` Material Template Library parsers, formatters,
+/// and direct OBJ -> STL bridge (`obj_to_stl` with automatic fan triangulation for n-gons).
+namespace stl_obj_gcode
+
+/// Resolved 0-based vertex reference inside an `ObjFace` (`v`, `v/vt`, `v//vn`, or `v/vt/vn`).
+@derive(Copy, Eq, Show)
+pub struct FaceVertex {
+    pub position: u64,
+    pub texcoord: Option<u64>,
+    pub normal: Option<u64>,
+}
+
+/// Construct a `FaceVertex` with position index only.
+@inline
+pub fn FaceVertex.pos(position: u64) -> FaceVertex {
+    FaceVertex { position, texcoord: .None, normal: .None }
+}
+
+/// Single polygonal face (`>= 3` vertices) with its active Wavefront grouping/material state.
+@derive(Eq, Show)
+pub struct ObjFace {
+    pub vertices: Vec<FaceVertex>,
+    pub object: Option<str>,
+    pub group: Option<str>,
+    pub material: Option<str>,
+    pub smoothing_group: u32,
+}
+
+/// Parsed Wavefront `.obj` scene holding geometry pools, polygonal faces, and grouping metadata.
+@derive(Eq, Show)
+pub struct ObjScene {
+    pub positions: Vec<Vec3>,
+    pub texcoords: Vec<Vec2>,
+    pub normals: Vec<Vec3>,
+    pub faces: Vec<ObjFace>,
+    pub objects: Vec<str>,
+    pub groups: Vec<str>,
+    pub mtllibs: Vec<str>,
+    pub materials_used: Vec<str>,
+    pub smoothing_groups: Vec<u32>,
+}
+
+/// Construct an empty `ObjScene`.
+pub fn ObjScene.new() -> ObjScene {
+    ObjScene {
+        positions: Vec.new<Vec3>(),
+        texcoords: Vec.new<Vec2>(),
+        normals: Vec.new<Vec3>(),
+        faces: Vec.new<ObjFace>(),
+        objects: Vec.new<str>(),
+        groups: Vec.new<str>(),
+        mtllibs: Vec.new<str>(),
+        materials_used: Vec.new<str>(),
+        smoothing_groups: Vec.new<u32>(),
+    }
+}
+
+/// Compute the 3D axis-aligned bounding box of all vertex positions in `scene`.
+pub fn ObjScene.bounding_box(scene: ObjScene) -> Option<BoundingBox3> {
+    if scene.positions.is_empty() {
+        return .None
+    }
+    let bbox: BoundingBox3 = BoundingBox3.from_point(scene.positions[0u64])
+    for i in 1u64..scene.positions.len() {
+        bbox.expand(scene.positions[i])
+    }
+    .Some(bbox)
+}
+
+/// Convert `scene` into an `StlMesh` by fan-triangulating every face (`n >= 3`).
+@inline
+pub fn ObjScene.to_stl_mesh(scene: ObjScene) -> StlMesh fails { CadError } {
+    obj_to_stl(scene)?
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront `.obj` Parser
+// ---------------------------------------------------------------------------
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    for i in 0u64..list.len() {
+        if list[i] == val {
+            return
+        }
+    }
+    list.push(val.clone())
+}
+
+priv fn push_unique_u32(mut list: Vec<u32>, val: u32) {
+    for i in 0u64..list.len() {
+        if list[i] == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+/// Resolve a Wavefront 1-based positive or relative negative index against current `pool_len`.
+priv fn resolve_obj_index(slice: [u8], pool_len: u64, line_no: u64) -> u64 fails { CadError } {
+    let raw: i64 = parse_i64_bytes(slice, line_no) catch {
+        CadError.InvalidInt { .. } => fail CadError.InvalidObjIndex { line: line_no },
+        _ => fail CadError.InvalidObjIndex { line: line_no },
+    }
+    if raw > 0i64 {
+        let idx: u64 = (raw - 1i64).to_u64()
+        if idx >= pool_len {
+            fail CadError.InvalidObjIndex { line: line_no }
+        }
+        idx
+    } else if raw < 0i64 {
+        // Guard against `i64.MIN` overflow before negating.
+        if raw == std.i64.MIN {
+            fail CadError.InvalidObjIndex { line: line_no }
+        }
+        let back: u64 = (0i64 - raw).to_u64()
+        if back > pool_len {
+            fail CadError.InvalidObjIndex { line: line_no }
+        }
+        pool_len - back
+    } else {
+        // 0 is illegal in Wavefront OBJ indexing.
+        fail CadError.InvalidObjIndex { line: line_no }
+    }
+}
+
+/// Parse one face vertex token (`v`, `v/vt`, `v//vn`, or `v/vt/vn`).
+priv fn parse_face_vertex(
+    tok: [u8],
+    pos_len: u64,
+    vt_len: u64,
+    vn_len: u64,
+    line_no: u64,
+) -> FaceVertex fails { CadError } {
+    let n: u64 = tok.len()
+    if n == 0u64 {
+        fail CadError.InvalidObjSyntax { line: line_no }
+    }
+    let slash1: Option<u64> = .None
+    let slash2: Option<u64> = .None
+    for i in 0u64..n {
+        if tok[i] == '/' {
+            if slash1.is_none() {
+                slash1 = .Some(i)
+            } else if slash2.is_none() {
+                slash2 = .Some(i)
+            } else {
+                // More than two slashes is invalid.
+                fail CadError.InvalidObjSyntax { line: line_no }
+            }
+        }
+    }
+    match slash1 {
+        .None => {
+            let p: u64 = resolve_obj_index(tok, pos_len, line_no)?
+            FaceVertex { position: p, texcoord: .None, normal: .None }
+        },
+        .Some(s1) => {
+            let p: u64 = resolve_obj_index(tok[0u64..s1], pos_len, line_no)?
+            match slash2 {
+                .None => {
+                    let vt_slice: [u8] = tok[(s1 + 1u64)..n]
+                    let vt: Option<u64> = if vt_slice.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(resolve_obj_index(vt_slice, vt_len, line_no)?)
+                    }
+                    FaceVertex { position: p, texcoord: vt, normal: .None }
+                },
+                .Some(s2) => {
+                    let vt_slice: [u8] = tok[(s1 + 1u64)..s2]
+                    let vn_slice: [u8] = tok[(s2 + 1u64)..n]
+                    let vt: Option<u64> = if vt_slice.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(resolve_obj_index(vt_slice, vt_len, line_no)?)
+                    }
+                    let vn: Option<u64> = if vn_slice.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(resolve_obj_index(vn_slice, vn_len, line_no)?)
+                    }
+                    FaceVertex { position: p, texcoord: vt, normal: vn }
+                },
+            }
+        },
+    }
+}
+
+/// Read the next logical Wavefront line (joining trailing `\` continuations and stripping `#` comments).
+priv fn read_logical_wavefront_line(
+    bytes: [u8],
+    mut idx: u64,
+    mut line_no: u64,
+    mut scratch: std.bytes.Bytes,
+) -> (bool, u64) {
+    let n: u64 = bytes.len()
+    if idx >= n {
+        return (false, line_no)
+    }
+    scratch.clear()
+    let start_line: u64 = line_no + 1u64
+    let continued: bool = true
+    while continued && idx < n {
+        line_no += 1u64
+        let seg_start: u64 = idx
+        while idx < n && bytes[idx] != '\n' {
+            idx += 1u64
+        }
+        let seg_end: u64 = if idx > seg_start && bytes[idx - 1u64] == '\r' {
+            idx - 1u64
+        } else {
+            idx
+        }
+        if idx < n && bytes[idx] == '\n' {
+            idx += 1u64
+        }
+        // Strip inline `#` comment before checking for trailing continuation backslash.
+        let code_end: u64 = seg_start
+        while code_end < seg_end && bytes[code_end] != '#' {
+            code_end += 1u64
+        }
+        if code_end > seg_start && bytes[code_end - 1u64] == '\\' && code_end == seg_end {
+            scratch.push_bytes(bytes[seg_start..(code_end - 1u64)])
+            scratch.push_byte(' ')
+            continued = true
+        } else {
+            scratch.push_bytes(bytes[seg_start..code_end])
+            continued = false
+        }
+    }
+    (true, start_line)
+}
+
+/// Parse a Wavefront `.obj` document string into an `ObjScene`.
+///
+/// Supports `v` (3/4/6 floats), `vt` (1/2/3 floats), `vn` (3 floats), `f` (`v`, `v/vt`,
+/// `v//vn`, `v/vt/vn`, positive 1-based and negative relative indices, arbitrary n-gons `n >= 3`),
+/// `o`, `g`, `mtllib`, `usemtl`, `s` (`off` / `0` / `<u32>`), `#` comments, and `\` line continuations.
+pub fn parse_obj(src: str) -> ObjScene fails { CadError } {
+    let bytes: [u8] = src
+    let scene: ObjScene = ObjScene.new()
+    let active_obj: Option<str> = .None
+    let active_grp: Option<str> = .None
+    let active_mtl: Option<str> = .None
+    let active_smooth: u32 = 0u32
+
+    let idx: u64 = 0u64
+    let line_no: u64 = 0u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    while idx < bytes.len() {
+        let (has_line, start_line) = read_logical_wavefront_line(bytes, mut idx, mut line_no, mut scratch)
+        if !has_line {
+            break
+        }
+        let line: [u8] = scratch.view_of()
+        let pos: u64 = 0u64
+        let .Some((ks, ke)) = next_line_token(line, mut pos) else {
+            continue
+        }
+        let kw: [u8] = line[ks..ke]
+
+        if kw.len() == 1u64 && kw[0u64] == 'v' {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let .Some((s1, e1)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let .Some((s2, e2)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let x: f64 = parse_finite_f64_bytes(line[s0..e0], start_line)?
+            let y: f64 = parse_finite_f64_bytes(line[s1..e1], start_line)?
+            let z: f64 = parse_finite_f64_bytes(line[s2..e2], start_line)?
+            // Optional homogeneous weight `w` (4th float) or vertex colors `r g b` (6 floats).
+            if next_line_token(line, mut pos) is .Some((s3, e3)) {
+                let w_or_r: f64 = parse_finite_f64_bytes(line[s3..e3], start_line)?
+                if next_line_token(line, mut pos) is .Some((s4, e4)) {
+                    let _ = parse_finite_f64_bytes(line[s4..e4], start_line)?
+                    let .Some((s5, e5)) = next_line_token(line, mut pos) else {
+                        fail CadError.InvalidObjSyntax { line: start_line }
+                    }
+                    let _ = parse_finite_f64_bytes(line[s5..e5], start_line)?
+                    if next_line_token(line, mut pos).is_some() {
+                        fail CadError.InvalidObjSyntax { line: start_line }
+                    }
+                    scene.positions.push(Vec3 { x, y, z })
+                } else {
+                    if w_or_r == 0.0 {
+                        fail CadError.InvalidObjSyntax { line: start_line }
+                    }
+                    let inv_w: f64 = 1.0 / w_or_r
+                    scene.positions.push(Vec3 {
+                        x: clean_zero(x * inv_w),
+                        y: clean_zero(y * inv_w),
+                        z: clean_zero(z * inv_w),
+                    })
+                }
+            } else {
+                scene.positions.push(Vec3 { x, y, z })
+            }
+        } else if kw.len() == 2u64 && kw[0u64] == 'v' && kw[1u64] == 't' {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let u: f64 = parse_finite_f64_bytes(line[s0..e0], start_line)?
+            let v: f64 = match next_line_token(line, mut pos) {
+                .Some((s1, e1)) => parse_finite_f64_bytes(line[s1..e1], start_line)?,
+                .None => 0.0,
+            }
+            if next_line_token(line, mut pos) is .Some((s2, e2)) {
+                let _ = parse_finite_f64_bytes(line[s2..e2], start_line)?
+                if next_line_token(line, mut pos).is_some() {
+                    fail CadError.InvalidObjSyntax { line: start_line }
+                }
+            }
+            scene.texcoords.push(Vec2 { u, v })
+        } else if kw.len() == 2u64 && kw[0u64] == 'v' && kw[1u64] == 'n' {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let .Some((s1, e1)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            let .Some((s2, e2)) = next_line_token(line, mut pos) else { fail CadError.InvalidObjSyntax { line: start_line } }
+            if next_line_token(line, mut pos).is_some() {
+                fail CadError.InvalidObjSyntax { line: start_line }
+            }
+            let x: f64 = parse_finite_f64_bytes(line[s0..e0], start_line)?
+            let y: f64 = parse_finite_f64_bytes(line[s1..e1], start_line)?
+            let z: f64 = parse_finite_f64_bytes(line[s2..e2], start_line)?
+            scene.normals.push(Vec3 { x, y, z })
+        } else if kw.len() == 1u64 && kw[0u64] == 'f' {
+            let verts: Vec<FaceVertex> = Vec.with_capacity<FaceVertex>(4u64)
+            let p_len: u64 = scene.positions.len()
+            let vt_len: u64 = scene.texcoords.len()
+            let vn_len: u64 = scene.normals.len()
+            while true {
+                let .Some((ts, te)) = next_line_token(line, mut pos) else {
+                    break
+                }
+                verts.push(parse_face_vertex(line[ts..te], p_len, vt_len, vn_len, start_line)?)
+            }
+            if verts.len() < 3u64 {
+                fail CadError.InvalidObjSyntax { line: start_line }
+            }
+            scene.faces.push(ObjFace {
+                vertices: move verts,
+                object: active_obj.clone(),
+                group: active_grp.clone(),
+                material: active_mtl.clone(),
+                smoothing_group: active_smooth,
+            })
+        } else if kw.len() == 1u64 && kw[0u64] == 'o' {
+            while pos < line.len() && is_horiz_ws(line[pos]) {
+                pos += 1u64
+            }
+            let end: u64 = line.len()
+            while end > pos && is_horiz_ws(line[end - 1u64]) {
+                end -= 1u64
+            }
+            if end > pos {
+                let name: str = bytes_to_str_checked(line[pos..end], 0u64)?
+                push_unique_str(mut scene.objects, name)
+                active_obj = .Some(name)
+            } else {
+                active_obj = .None
+            }
+        } else if kw.len() == 1u64 && kw[0u64] == 'g' {
+            while pos < line.len() && is_horiz_ws(line[pos]) {
+                pos += 1u64
+            }
+            let end: u64 = line.len()
+            while end > pos && is_horiz_ws(line[end - 1u64]) {
+                end -= 1u64
+            }
+            if end > pos {
+                let name: str = bytes_to_str_checked(line[pos..end], 0u64)?
+                push_unique_str(mut scene.groups, name)
+                active_grp = .Some(name)
+            } else {
+                active_grp = .None
+            }
+        } else if eq_ascii_ci(kw, b"mtllib") {
+            while pos < line.len() && is_horiz_ws(line[pos]) {
+                pos += 1u64
+            }
+            let end: u64 = line.len()
+            while end > pos && is_horiz_ws(line[end - 1u64]) {
+                end -= 1u64
+            }
+            if end > pos {
+                let lib_name: str = bytes_to_str_checked(line[pos..end], 0u64)?
+                push_unique_str(mut scene.mtllibs, lib_name)
+            }
+        } else if eq_ascii_ci(kw, b"usemtl") {
+            while pos < line.len() && is_horiz_ws(line[pos]) {
+                pos += 1u64
+            }
+            let end: u64 = line.len()
+            while end > pos && is_horiz_ws(line[end - 1u64]) {
+                end -= 1u64
+            }
+            if end > pos {
+                let mat: str = bytes_to_str_checked(line[pos..end], 0u64)?
+                push_unique_str(mut scene.materials_used, mat)
+                active_mtl = .Some(mat)
+            } else {
+                active_mtl = .None
+            }
+        } else if kw.len() == 1u64 && kw[0u64] == 's' {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else {
+                fail CadError.InvalidObjSyntax { line: start_line }
+            }
+            let tok: [u8] = line[s0..e0]
+            if eq_ascii_ci(tok, b"off") {
+                active_smooth = 0u32
+            } else {
+                active_smooth = parse_u32_bytes(tok, start_line)?
+            }
+            push_unique_u32(mut scene.smoothing_groups, active_smooth)
+        } else {
+            // Skip auxiliary Wavefront directives (`vp`, `l`, `p`, `cstype`, `lod`, etc.) cleanly.
+            continue
+        }
+    }
+    scene
+}
+
+/// Format an `ObjScene` back to canonical Wavefront `.obj` text.
+pub fn format_obj(scene: ObjScene) -> str {
+    let est: u64 = 64u64
+        + scene.positions.len() * 32u64
+        + scene.texcoords.len() * 24u64
+        + scene.normals.len() * 32u64
+        + scene.faces.len() * 40u64
+    let out: std.text.Builder = std.text.Builder.with_capacity(est)
+
+    for i in 0u64..scene.mtllibs.len() {
+        out.push_str("mtllib ")
+        out.push_str(scene.mtllibs[i])
+        out.push_byte('\n')
+    }
+    for i in 0u64..scene.positions.len() {
+        let p: Vec3 = scene.positions[i]
+        out.push_str("v ")
+        push_f64_clean(mut out, p.x)
+        out.push_byte(' ')
+        push_f64_clean(mut out, p.y)
+        out.push_byte(' ')
+        push_f64_clean(mut out, p.z)
+        out.push_byte('\n')
+    }
+    for i in 0u64..scene.texcoords.len() {
+        let t: Vec2 = scene.texcoords[i]
+        out.push_str("vt ")
+        push_f64_clean(mut out, t.u)
+        out.push_byte(' ')
+        push_f64_clean(mut out, t.v)
+        out.push_byte('\n')
+    }
+    for i in 0u64..scene.normals.len() {
+        let vn: Vec3 = scene.normals[i]
+        out.push_str("vn ")
+        push_f64_clean(mut out, vn.x)
+        out.push_byte(' ')
+        push_f64_clean(mut out, vn.y)
+        out.push_byte(' ')
+        push_f64_clean(mut out, vn.z)
+        out.push_byte('\n')
+    }
+
+    let cur_obj: Option<str> = .None
+    let cur_grp: Option<str> = .None
+    let cur_mtl: Option<str> = .None
+    let cur_smooth: u32 = 0u32
+    let smooth_emitted: bool = false
+
+    for i in 0u64..scene.faces.len() {
+        let f: view ObjFace = scene.faces[i]
+        if f.object != cur_obj {
+            if f.object is .Some(name) {
+                out.push_str("o ")
+                out.push_str(name)
+                out.push_byte('\n')
+            } else {
+                out.push_str("o\n")
+            }
+            cur_obj = f.object.clone()
+        }
+        if f.group != cur_grp {
+            if f.group is .Some(name) {
+                out.push_str("g ")
+                out.push_str(name)
+                out.push_byte('\n')
+            } else {
+                out.push_str("g\n")
+            }
+            cur_grp = f.group.clone()
+        }
+        if f.material != cur_mtl {
+            if f.material is .Some(mat) {
+                out.push_str("usemtl ")
+                out.push_str(mat)
+                out.push_byte('\n')
+            } else {
+                out.push_str("usemtl\n")
+            }
+            cur_mtl = f.material.clone()
+        }
+        if f.smoothing_group != cur_smooth || (f.smoothing_group != 0u32 && !smooth_emitted) {
+            if f.smoothing_group == 0u32 {
+                out.push_str("s off\n")
+            } else {
+                out.push_str("s ")
+                out.push_u64(f.smoothing_group.to_u64())
+                out.push_byte('\n')
+            }
+            cur_smooth = f.smoothing_group
+            smooth_emitted = true
+        }
+        out.push_byte('f')
+        for j in 0u64..f.vertices.len() {
+            let fv: FaceVertex = f.vertices[j]
+            out.push_byte(' ')
+            out.push_u64(fv.position + 1u64)
+            match (fv.texcoord, fv.normal) {
+                (.None, .None) => (),
+                (.Some(vt), .None) => {
+                    out.push_byte('/')
+                    out.push_u64(vt + 1u64)
+                },
+                (.None, .Some(vn)) => {
+                    out.push_str("//")
+                    out.push_u64(vn + 1u64)
+                },
+                (.Some(vt), .Some(vn)) => {
+                    out.push_byte('/')
+                    out.push_u64(vt + 1u64)
+                    out.push_byte('/')
+                    out.push_u64(vn + 1u64)
+                },
+            }
+        }
+        out.push_byte('\n')
+    }
+
+    out.finish()
+}
+
+/// Convert a Wavefront `ObjScene` directly into an `StlMesh`, automatically fan-triangulating
+/// quads and arbitrary n-gons (`(v[0], v[i], v[i+1])` for `i = 1..n-1`).
+pub fn obj_to_stl(scene: ObjScene) -> StlMesh fails { CadError } {
+    let mesh_name: str = if !scene.objects.is_empty() {
+        scene.objects[0u64].clone()
+    } else if !scene.groups.is_empty() {
+        scene.groups[0u64].clone()
+    } else {
+        "obj_mesh"
+    }
+
+    let pos_len: u64 = scene.positions.len()
+    let vn_len: u64 = scene.normals.len()
+    let est_tris: u64 = 0u64
+    for i in 0u64..scene.faces.len() {
+        let fv_len: u64 = scene.faces[i].vertices.len()
+        if fv_len >= 3u64 {
+            est_tris += fv_len - 2u64
+        }
+    }
+
+    let triangles: Vec<Triangle> = Vec.with_capacity<Triangle>(est_tris)
+    for fi in 0u64..scene.faces.len() {
+        let f: view ObjFace = scene.faces[fi]
+        let n: u64 = f.vertices.len()
+        if n < 3u64 {
+            continue
+        }
+        let fv0: FaceVertex = f.vertices[0u64]
+        if fv0.position >= pos_len {
+            fail CadError.InvalidObjIndex { line: fi + 1u64 }
+        }
+        let p0: Vec3 = scene.positions[fv0.position]
+
+        for k in 1u64..(n - 1u64) {
+            let fv1: FaceVertex = f.vertices[k]
+            let fv2: FaceVertex = f.vertices[k + 1u64]
+            if fv1.position >= pos_len || fv2.position >= pos_len {
+                fail CadError.InvalidObjIndex { line: fi + 1u64 }
+            }
+            let p1: Vec3 = scene.positions[fv1.position]
+            let p2: Vec3 = scene.positions[fv2.position]
+            let geom_normal: Vec3 = p1.sub(p0).cross(p2.sub(p0)).normalize()
+            let normal: Vec3 = if geom_normal.len_sq() > 0.0 {
+                geom_normal
+            } else if fv0.normal is .Some(n0) {
+                if n0 < vn_len { scene.normals[n0].normalize() } else { Vec3.zero() }
+            } else {
+                Vec3.zero()
+            }
+            triangles.push(Triangle {
+                normal,
+                v0: p0,
+                v1: p1,
+                v2: p2,
+                attr_byte_count: 0u16,
+            })
+        }
+    }
+
+    StlMesh.with_triangles(mesh_name, move triangles)
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront `.mtl` (Material Template Library) Types, Parser & Formatter
+// ---------------------------------------------------------------------------
+
+/// Single Wavefront `.mtl` material definition.
+@derive(Eq, Show)
+pub struct MtlMaterial {
+    pub name: str,
+    pub ka: Option<Vec3>,
+    pub kd: Option<Vec3>,
+    pub ks: Option<Vec3>,
+    pub ke: Option<Vec3>,
+    pub ns: Option<f64>,
+    pub ni: Option<f64>,
+    pub d: Option<f64>,
+    pub tr: Option<f64>,
+    pub illum: Option<u8>,
+    pub map_kd: Option<str>,
+    pub map_bump: Option<str>,
+    pub map_ks: Option<str>,
+    pub map_ka: Option<str>,
+    pub map_d: Option<str>,
+}
+
+/// Construct an empty `MtlMaterial` with the given `name`.
+pub fn MtlMaterial.new(name: str) -> MtlMaterial {
+    MtlMaterial {
+        name: name.clone(),
+        ka: .None,
+        kd: .None,
+        ks: .None,
+        ke: .None,
+        ns: .None,
+        ni: .None,
+        d: .None,
+        tr: .None,
+        illum: .None,
+        map_kd: .None,
+        map_bump: .None,
+        map_ks: .None,
+        map_ka: .None,
+        map_d: .None,
+    }
+}
+
+/// Effective opacity in `[0.0, 1.0]`: returns `d` when present, else `1.0 - tr`, else `1.0`.
+@inline
+pub fn MtlMaterial.opacity(m: MtlMaterial) -> f64 {
+    match m.d {
+        .Some(v) => v,
+        .None => match m.tr {
+            .Some(t) => clean_zero(1.0 - t),
+            .None => 1.0,
+        },
+    }
+}
+
+/// Collection of Wavefront `.mtl` materials.
+@derive(Eq, Show)
+pub struct MtlLibrary {
+    pub materials: Vec<MtlMaterial>,
+}
+
+/// Construct an empty `MtlLibrary`.
+pub fn MtlLibrary.new() -> MtlLibrary {
+    MtlLibrary { materials: Vec.new<MtlMaterial>() }
+}
+
+/// Number of materials in the library.
+@inline
+pub fn MtlLibrary.len(lib: MtlLibrary) -> u64 {
+    lib.materials.len()
+}
+
+/// Look up a material by exact name, returning a borrowed view without cloning.
+pub fn MtlLibrary.find(lib: MtlLibrary, name: str) -> Option<view MtlMaterial> {
+    for i in 0u64..lib.materials.len() {
+        if lib.materials[i].name == name {
+            return .Some(lib.materials[i])
+        }
+    }
+    .None
+}
+
+priv fn parse_mtl_rgb(line: [u8], mut pos: u64, line_no: u64) -> Vec3 fails { CadError } {
+    let .Some((s0, e0)) = next_line_token(line, mut pos) else {
+        fail CadError.InvalidMtlSyntax { line: line_no }
+    }
+    let r: f64 = parse_finite_f64_bytes(line[s0..e0], line_no)?
+    match next_line_token(line, mut pos) {
+        .None => Vec3 { x: r, y: r, z: r },
+        .Some((s1, e1)) => {
+            let g: f64 = parse_finite_f64_bytes(line[s1..e1], line_no)?
+            let .Some((s2, e2)) = next_line_token(line, mut pos) else {
+                fail CadError.InvalidMtlSyntax { line: line_no }
+            }
+            let b: f64 = parse_finite_f64_bytes(line[s2..e2], line_no)?
+            Vec3 { x: r, y: g, z: b }
+        },
+    }
+}
+
+priv fn parse_mtl_rest_trimmed(line: [u8], pos: u64, line_no: u64) -> str fails { CadError } {
+    let p: u64 = pos
+    while p < line.len() && is_horiz_ws(line[p]) {
+        p += 1u64
+    }
+    let end: u64 = line.len()
+    while end > p && is_horiz_ws(line[end - 1u64]) {
+        end -= 1u64
+    }
+    if end == p {
+        fail CadError.InvalidMtlSyntax { line: line_no }
+    }
+    bytes_to_str_checked(line[p..end], 0u64)?
+}
+
+/// Parse a Wavefront `.mtl` Material Template Library string into an `MtlLibrary`.
+///
+/// Supports `newmtl`, `Ka`, `Kd`, `Ks`, `Ke`, `Ns`, `Ni`, `d` (including `-halo`), `Tr`, `illum`,
+/// `map_Kd`, `map_Bump`/`bump`, `map_Ks`, `map_Ka`, `map_d`, `#` comments, and `\` continuations.
+pub fn parse_mtl(src: str) -> MtlLibrary fails { CadError } {
+    let bytes: [u8] = src
+    let lib: MtlLibrary = MtlLibrary.new()
+    let idx: u64 = 0u64
+    let line_no: u64 = 0u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    while idx < bytes.len() {
+        let (has_line, start_line) = read_logical_wavefront_line(bytes, mut idx, mut line_no, mut scratch)
+        if !has_line {
+            break
+        }
+        let line: [u8] = scratch.view_of()
+        let pos: u64 = 0u64
+        let .Some((ks, ke)) = next_line_token(line, mut pos) else {
+            continue
+        }
+        let kw: [u8] = line[ks..ke]
+
+        if eq_ascii_ci(kw, b"newmtl") {
+            let mat_name: str = parse_mtl_rest_trimmed(line, pos, start_line)?
+            lib.materials.push(MtlMaterial.new(mat_name))
+            continue
+        }
+        if lib.materials.is_empty() {
+            fail CadError.InvalidMtlSyntax { line: start_line }
+        }
+        let cur: u64 = lib.materials.len() - 1u64
+
+        if eq_ascii_ci(kw, b"ka") {
+            lib.materials[cur].ka = .Some(parse_mtl_rgb(line, mut pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"kd") {
+            lib.materials[cur].kd = .Some(parse_mtl_rgb(line, mut pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"ks") {
+            lib.materials[cur].ks = .Some(parse_mtl_rgb(line, mut pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"ke") {
+            lib.materials[cur].ke = .Some(parse_mtl_rgb(line, mut pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"ns") {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidMtlSyntax { line: start_line } }
+            lib.materials[cur].ns = .Some(parse_finite_f64_bytes(line[s0..e0], start_line)?)
+        } else if eq_ascii_ci(kw, b"ni") {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidMtlSyntax { line: start_line } }
+            lib.materials[cur].ni = .Some(parse_finite_f64_bytes(line[s0..e0], start_line)?)
+        } else if eq_ascii_ci(kw, b"d") {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidMtlSyntax { line: start_line } }
+            let val_slice: [u8] = if eq_ascii_ci(line[s0..e0], b"-halo") {
+                let .Some((s1, e1)) = next_line_token(line, mut pos) else {
+                    fail CadError.InvalidMtlSyntax { line: start_line }
+                }
+                line[s1..e1]
+            } else {
+                line[s0..e0]
+            }
+            lib.materials[cur].d = .Some(parse_finite_f64_bytes(val_slice, start_line)?)
+        } else if eq_ascii_ci(kw, b"tr") {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidMtlSyntax { line: start_line } }
+            lib.materials[cur].tr = .Some(parse_finite_f64_bytes(line[s0..e0], start_line)?)
+        } else if eq_ascii_ci(kw, b"illum") {
+            let .Some((s0, e0)) = next_line_token(line, mut pos) else { fail CadError.InvalidMtlSyntax { line: start_line } }
+            let code: u32 = parse_u32_bytes(line[s0..e0], start_line)?
+            if code > 10u32 {
+                fail CadError.InvalidMtlSyntax { line: start_line }
+            }
+            lib.materials[cur].illum = .Some(code.to_u8())
+        } else if eq_ascii_ci(kw, b"map_kd") {
+            lib.materials[cur].map_kd = .Some(parse_mtl_rest_trimmed(line, pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"map_bump") || eq_ascii_ci(kw, b"bump") {
+            lib.materials[cur].map_bump = .Some(parse_mtl_rest_trimmed(line, pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"map_ks") {
+            lib.materials[cur].map_ks = .Some(parse_mtl_rest_trimmed(line, pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"map_ka") {
+            lib.materials[cur].map_ka = .Some(parse_mtl_rest_trimmed(line, pos, start_line)?)
+        } else if eq_ascii_ci(kw, b"map_d") {
+            lib.materials[cur].map_d = .Some(parse_mtl_rest_trimmed(line, pos, start_line)?)
+        } else {
+            // Skip unknown PBR extensions (`Pr`, `Pm`, `map_Pr`, `Tf`, etc.) cleanly.
+            continue
+        }
+    }
+    lib
+}
+
+priv fn push_mtl_rgb_line(mut out: std.text.Builder, tag: str, color: Vec3) {
+    out.push_str(tag)
+    out.push_byte(' ')
+    push_f64_clean(mut out, color.x)
+    out.push_byte(' ')
+    push_f64_clean(mut out, color.y)
+    out.push_byte(' ')
+    push_f64_clean(mut out, color.z)
+    out.push_byte('\n')
+}
+
+/// Format an `MtlLibrary` to canonical Wavefront `.mtl` text.
+pub fn format_mtl(lib: MtlLibrary) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(64u64 + lib.materials.len() * 192u64)
+    for i in 0u64..lib.materials.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        let m: view MtlMaterial = lib.materials[i]
+        out.push_str("newmtl ")
+        out.push_str(m.name)
+        out.push_byte('\n')
+        if m.ka is .Some(c) { push_mtl_rgb_line(mut out, "Ka", c) }
+        if m.kd is .Some(c) { push_mtl_rgb_line(mut out, "Kd", c) }
+        if m.ks is .Some(c) { push_mtl_rgb_line(mut out, "Ks", c) }
+        if m.ke is .Some(c) { push_mtl_rgb_line(mut out, "Ke", c) }
+        if m.ns is .Some(v) {
+            out.push_str("Ns ")
+            push_f64_clean(mut out, v)
+            out.push_byte('\n')
+        }
+        if m.ni is .Some(v) {
+            out.push_str("Ni ")
+            push_f64_clean(mut out, v)
+            out.push_byte('\n')
+        }
+        if m.d is .Some(v) {
+            out.push_str("d ")
+            push_f64_clean(mut out, v)
+            out.push_byte('\n')
+        }
+        if m.tr is .Some(v) {
+            out.push_str("Tr ")
+            push_f64_clean(mut out, v)
+            out.push_byte('\n')
+        }
+        if m.illum is .Some(code) {
+            out.push_str("illum ")
+            out.push_u64(code.to_u64())
+            out.push_byte('\n')
+        }
+        if m.map_ka is .Some(p) {
+            out.push_str("map_Ka ")
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        if m.map_kd is .Some(p) {
+            out.push_str("map_Kd ")
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        if m.map_ks is .Some(p) {
+            out.push_str("map_Ks ")
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        if m.map_bump is .Some(p) {
+            out.push_str("map_Bump ")
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        if m.map_d is .Some(p) {
+            out.push_str("map_d ")
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+    }
+    out.finish()
+}

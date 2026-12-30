@@ -1,0 +1,361 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `peek_stl_binary_header`,
+/// `peek_stl_binary_header_bytes`, and `verify_gcode_checksum`, plus `std.Tape` property
+/// and arbitrary-byte fuzzing tests across all STL, OBJ, MTL, and G-code codecs.
+namespace stl_obj_gcode
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget(max_heap_allocs: 0)` proofs
+// ---------------------------------------------------------------------------
+
+/// Helper constructing a valid Binary STL byte buffer in advance (outside the zero-alloc budget).
+priv fn build_sample_binary_stl(hdr_text: str, tri_count: u32) -> Vec<u8> {
+    let total: u64 = 84u64 + tri_count.to_u64() * 50u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let src: [u8] = hdr_text
+    let n: u64 = if src.len() < 80u64 { src.len() } else { 80u64 }
+    for i in 0u64..n {
+        b.push_byte(src[i])
+    }
+    for _ in n..80u64 {
+        b.push_byte(0u8)
+    }
+    b.push_u32_le(tri_count)
+    for _ in 0u64..tri_count.to_u64() {
+        for _ in 0u64..50u64 {
+            b.push_byte(0u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_peek_stl_and_gcode_checksum(
+    short_bin: [u8],
+    solid_trap_bin: [u8],
+    full80_bin: [u8],
+    bad_len_bin: [u8],
+    valid_gc1: str,
+    valid_gc2: str,
+    invalid_gc: str,
+) -> bool fails { CadError } {
+    // 1. peek_stl_binary_header (returns `(str, u32)`) on inline-SSO headers (<= 23B) -> 0 heap allocs
+    let (h1, c1) = peek_stl_binary_header(short_bin)?
+    let (h2, c2) = peek_stl_binary_header(solid_trap_bin)?
+
+    // 2. peek_stl_binary_header_bytes on full 80-byte non-NUL header -> 0 heap allocs
+    let (h80, c80) = peek_stl_binary_header_bytes(full80_bin)?
+
+    // 3. Error paths of peek_stl_binary_header -> 0 heap allocs
+    let e_empty: Result<(str, u32), CadError> = try peek_stl_binary_header(b"")
+    let e_short: Result<(str, u32), CadError> = try peek_stl_binary_header(b"too_short")
+    let e_mis: Result<(str, u32), CadError> = try peek_stl_binary_header(bad_len_bin)
+
+    // 4. verify_gcode_checksum & verify_gcode_checksum_bytes -> 0 heap allocs (happy & error paths)
+    let ok_gc1: bool = verify_gcode_checksum(valid_gc1)
+    let ok_gc2: bool = verify_gcode_checksum(valid_gc2)
+    let bad_gc1: bool = !verify_gcode_checksum(invalid_gc)
+    let bad_gc2: bool = !verify_gcode_checksum("G1 X10 Y20")
+    let bad_gc3: bool = !verify_gcode_checksum("N1 G28*999")
+    let bad_gc4: bool = !verify_gcode_checksum("N1 G28*18 garbage")
+    let ok_raw: bool = verify_gcode_checksum_bytes(valid_gc1)
+
+    h1 == "BinaryCube"
+        && c1 == 12u32
+        && h2 == "solid BinaryCube"
+        && c2 == 4u32
+        && h80.len() == 80u64
+        && c80 == 2u32
+        && e_empty.is_err()
+        && e_short.is_err()
+        && e_mis.is_err()
+        && ok_gc1
+        && ok_gc2
+        && bad_gc1
+        && bad_gc2
+        && bad_gc3
+        && bad_gc4
+        && ok_raw
+}
+
+test "budget: peek_stl_binary_header and verify_gcode_checksum execute with 0 heap allocs" {
+    let short_bin: Vec<u8> = build_sample_binary_stl("BinaryCube", 12u32)
+    let solid_trap_bin: Vec<u8> = build_sample_binary_stl("solid BinaryCube", 4u32)
+    let full80_bin: Vec<u8> = build_sample_binary_stl(
+        "01234567890123456789012345678901234567890123456789012345678901234567890123456789",
+        2u32,
+    )
+    let bad_len_bin: Vec<u8> = short_bin.clone()
+    let _ = bad_len_bin.pop()?
+
+    let p1: str = "N1 G28"
+    let cs1: u8 = compute_gcode_checksum(p1)
+    let valid_gc1: str = "${p1}*${cs1}"
+
+    let p2: str = "N42 G1 X10.5 Y20.25 E0.8 F1800 (inline note)"
+    let cs2: u8 = compute_gcode_checksum(p2)
+    let valid_gc2: str = "${p2}*${cs2} ; trailing comment"
+
+    let invalid_gc: str = "${p1}*${cs1 ^ 1u8}"
+
+    assert zero_alloc_peek_stl_and_gcode_checksum(
+        short_bin.view_of(),
+        solid_trap_bin.view_of(),
+        full80_bin.view_of(),
+        bad_len_bin.view_of(),
+        valid_gc1,
+        valid_gc2,
+        invalid_gc,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// `std.Tape` Generators
+// ---------------------------------------------------------------------------
+
+/// Draw an exact finite `f32`-representable decimal coordinate in `[-50.0, 50.0]` (0.25 steps).
+priv fn draw_coord_f32_exact(mut t: std.Tape) -> f64 {
+    let raw: i64 = t.pick(401u64).to_i64() - 200i64
+    raw.to_f64() * 0.25
+}
+
+priv fn draw_vec3(mut t: std.Tape) -> Vec3 {
+    Vec3 {
+        x: draw_coord_f32_exact(mut t),
+        y: draw_coord_f32_exact(mut t),
+        z: draw_coord_f32_exact(mut t),
+    }
+}
+
+priv fn draw_ident(mut t: std.Tape, prefix: str, max_extra: u64) -> str {
+    let alpha: [u8] = "abcXYZ0123_-"
+    let extra: u64 = t.pick(max_extra + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + extra)
+    b.push_str(prefix)
+    for _ in 0u64..extra {
+        b.push_byte(alpha[t.pick(alpha.len())])
+    }
+    b.to_str() ?? "id"
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Property & Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "property: Binary STL and ASCII STL lossless round-trip + auto-detect parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        // Sometimes start binary header with "solid " to continuously stress the auto-detect trap!
+        let prefix: str = if t.pick(2u64) == 0u64 { "solid bin_" } else { "mesh_" }
+        let name: str = draw_ident(mut t, prefix, 10u64)
+        let tri_cnt: u64 = t.pick(12u64)
+        let tris: Vec<Triangle> = Vec.with_capacity<Triangle>(tri_cnt)
+        for _ in 0u64..tri_cnt {
+            let v0: Vec3 = draw_vec3(mut t)
+            let v1: Vec3 = draw_vec3(mut t)
+            let v2: Vec3 = draw_vec3(mut t)
+            let n: Vec3 = draw_vec3(mut t)
+            let attr: u16 = t.pick(65536u64).to_u16()
+            tris.push(Triangle { normal: n, v0, v1, v2, attr_byte_count: attr })
+        }
+        let mesh: StlMesh = StlMesh.with_triangles(name, move tris)
+
+        // Binary STL round-trip (exact equality + byte-for-byte wire idempotence)
+        let bin: Vec<u8> = encode_stl_binary(mesh)?
+        assert detect_stl_format(bin.view_of()) == .Binary
+        let (peek_name, peek_n) = peek_stl_binary_header(bin.view_of())?
+        assert peek_name == mesh.name
+        assert peek_n.to_u64() == tri_cnt
+        let reparsed_bin: StlMesh = parse_stl(bin.view_of())?
+        assert reparsed_bin == mesh
+        assert encode_stl_binary(reparsed_bin)? == bin
+
+        // ASCII STL round-trip (exact equality when attr_byte_count = 0)
+        let ascii: str = encode_stl_ascii(mesh)
+        assert detect_stl_format(ascii) == .Ascii
+        let reparsed_ascii: StlMesh = parse_stl(ascii)?
+        assert reparsed_ascii.name == mesh.name
+        assert reparsed_ascii.triangles.len() == mesh.triangles.len()
+        for k in 0u64..mesh.triangles.len() {
+            assert reparsed_ascii.triangles[k].normal == mesh.triangles[k].normal
+            assert reparsed_ascii.triangles[k].v0 == mesh.triangles[k].v0
+            assert reparsed_ascii.triangles[k].v1 == mesh.triangles[k].v1
+            assert reparsed_ascii.triangles[k].v2 == mesh.triangles[k].v2
+        }
+        // JSON report always valid JSON
+        let stats: MeshStats = analyze_mesh(reparsed_bin)
+        assert std.json.Value.parse(stats_to_json(stats))?.is_object()
+    }
+}
+
+test "property: Wavefront OBJ & MTL lossless round-trip + OBJ->STL fan triangulation count" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let scene: ObjScene = ObjScene.new()
+        let v_cnt: u64 = 3u64 + t.pick(12u64)
+        let vt_cnt: u64 = 1u64 + t.pick(6u64)
+        let vn_cnt: u64 = 1u64 + t.pick(6u64)
+        for _ in 0u64..v_cnt {
+            scene.positions.push(draw_vec3(mut t))
+        }
+        for _ in 0u64..vt_cnt {
+            scene.texcoords.push(Vec2.new(draw_coord_f32_exact(mut t), draw_coord_f32_exact(mut t)))
+        }
+        for _ in 0u64..vn_cnt {
+            scene.normals.push(draw_vec3(mut t))
+        }
+        scene.mtllibs.push(draw_ident(mut t, "lib_", 6u64))
+
+        let f_cnt: u64 = 1u64 + t.pick(8u64)
+        let expected_tris: u64 = 0u64
+        for _ in 0u64..f_cnt {
+            let deg: u64 = 3u64 + t.pick(4u64) // 3..=6 vertices (triangles, quads, pentagons, hexagons)
+            expected_tris += deg - 2u64
+            let fverts: Vec<FaceVertex> = Vec.with_capacity<FaceVertex>(deg)
+            let mode: u64 = t.pick(4u64)
+            for _ in 0u64..deg {
+                let pi: u64 = t.pick(v_cnt)
+                let vti: Option<u64> = if mode == 1u64 || mode == 3u64 { .Some(t.pick(vt_cnt)) } else { .None }
+                let vni: Option<u64> = if mode == 2u64 || mode == 3u64 { .Some(t.pick(vn_cnt)) } else { .None }
+                fverts.push(FaceVertex { position: pi, texcoord: vti, normal: vni })
+            }
+            scene.faces.push(ObjFace {
+                vertices: move fverts,
+                object: .Some("ObjA"),
+                group: if t.pick(2u64) == 0u64 { .None } else { .Some("Grp1") },
+                material: if t.pick(2u64) == 0u64 { .None } else { .Some("Mat1") },
+                smoothing_group: t.pick(3u64).to_u32(),
+            })
+        }
+
+        let formatted: str = format_obj(scene)
+        let reparsed: ObjScene = parse_obj(formatted)?
+        assert reparsed.positions == scene.positions
+        assert reparsed.texcoords == scene.texcoords
+        assert reparsed.normals == scene.normals
+        assert reparsed.faces == scene.faces
+        assert reparsed.mtllibs == scene.mtllibs
+
+        let stl: StlMesh = obj_to_stl(reparsed)?
+        assert stl.triangle_count() == expected_tris
+
+        // MTL round-trip
+        let lib: MtlLibrary = MtlLibrary.new()
+        let mat_cnt: u64 = 1u64 + t.pick(4u64)
+        for mi in 0u64..mat_cnt {
+            let m: MtlMaterial = MtlMaterial.new("mat_${mi}_${t.pick(99u64)}")
+            if t.pick(2u64) == 1u64 { m.ka = .Some(draw_vec3(mut t)) }
+            if t.pick(2u64) == 1u64 { m.kd = .Some(draw_vec3(mut t)) }
+            if t.pick(2u64) == 1u64 { m.ks = .Some(draw_vec3(mut t)) }
+            if t.pick(2u64) == 1u64 { m.ns = .Some(t.pick(500u64).to_f64() * 0.5) }
+            if t.pick(2u64) == 1u64 { m.d = .Some(t.pick(101u64).to_f64() * 0.01) }
+            if t.pick(2u64) == 1u64 { m.illum = .Some(t.pick(11u64).to_u8()) }
+            if t.pick(2u64) == 1u64 { m.map_kd = .Some(draw_ident(mut t, "tex_", 6u64)) }
+            lib.materials.push(move m)
+        }
+        let mtl_text: str = format_mtl(lib)
+        assert parse_mtl(mtl_text)? == lib
+    }
+}
+
+test "property: G-code round-trip with checksums, comments, and physical estimator invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cmds: [(u8, u32); 8] = [
+        ('G', 0u32),
+        ('G', 1u32),
+        ('G', 2u32),
+        ('G', 3u32),
+        ('G', 90u32),
+        ('M', 83u32),
+        ('M', 104u32),
+        ('M', 140u32),
+    ]
+    let pletters: [u8; 7] = ['X', 'Y', 'Z', 'E', 'F', 'I', 'J']
+
+    for _ in 0u64..16u64 {
+        let prog: GcodeProgram = GcodeProgram.new()
+        let line_cnt: u64 = 1u64 + t.pick(16u64)
+        for li in 0u64..line_cnt {
+            let cmd: (u8, u32) = cmds[t.pick(8u64)]
+            let params: Vec<(u8, f64)> = Vec.new<(u8, f64)>()
+            if cmd.0 == 'G' && cmd.1 <= 3u32 {
+                let pcnt: u64 = 1u64 + t.pick(4u64)
+                for _ in 0u64..pcnt {
+                    let pl: u8 = pletters[t.pick(7u64)]
+                    let pv: f64 = if pl == 'F' {
+                        (1u64 + t.pick(60u64)).to_f64() * 100.0
+                    } else {
+                        draw_coord_f32_exact(mut t)
+                    }
+                    params.push((pl, pv))
+                }
+            } else if cmd.0 == 'M' && (cmd.1 == 104u32 || cmd.1 == 140u32) {
+                params.push(('S', t.pick(260u64).to_f64()))
+            }
+            let ln: Option<u32> = if t.pick(2u64) == 1u64 { .Some((li + 1u64).to_u32()) } else { .None }
+            let want_cs: Option<u8> = if t.pick(2u64) == 1u64 { .Some(0u8) } else { .None }
+            let cmt: Option<str> = if t.pick(2u64) == 1u64 { .Some(draw_ident(mut t, "note_", 6u64)) } else { .None }
+            prog.lines.push(GcodeLine {
+                command: .Some(cmd),
+                params: move params,
+                line_number: ln,
+                checksum: want_cs,
+                comment: cmt,
+            })
+        }
+
+        let wire: str = format_gcode(prog)
+        let reparsed: GcodeProgram = parse_gcode(wire)?
+        assert reparsed.lines.len() == prog.lines.len()
+        for k in 0u64..prog.lines.len() {
+            assert reparsed.lines[k].command == prog.lines[k].command
+            assert reparsed.lines[k].params == prog.lines[k].params
+            assert reparsed.lines[k].line_number == prog.lines[k].line_number
+            assert reparsed.lines[k].comment == prog.lines[k].comment
+            assert reparsed.lines[k].checksum.is_some() == prog.lines[k].checksum.is_some()
+        }
+        // Idempotent wire output
+        assert format_gcode(reparsed) == wire
+
+        // Estimator invariants never produce NaN/negative values and emit valid JSON
+        let est: PrintEstimate = analyze_gcode(reparsed, 1.75)
+        assert est.travel_distance_mm >= 0.0 && est.travel_distance_mm.is_finite()
+        assert est.extrusion_distance_mm >= 0.0 && est.extrusion_distance_mm.is_finite()
+        assert est.filament_used_mm >= 0.0 && est.filament_used_mm.is_finite()
+        assert est.filament_volume_cm3 >= 0.0 && est.filament_volume_cm3.is_finite()
+        assert est.estimated_duration_secs >= 0.0 && est.estimated_duration_secs.is_finite()
+        assert std.json.Value.parse(estimate_to_json(est, DENSITY_PLA))?.is_object()
+    }
+}
+
+test "fuzz: arbitrary bytes never trap in any STL, OBJ, MTL, or G-code parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 200u64)
+        let view_raw: [u8] = raw.view_of()
+
+        // Binary / auto-detect STL parsers must never trap
+        let _ = detect_stl_format(view_raw)
+        let _ = try peek_stl_binary_header_bytes(view_raw)
+        let _ = try peek_stl_binary_header(view_raw)
+        let _ = try parse_stl_binary_with_limit(view_raw, 1024u64)
+        let _ = try parse_stl(view_raw)
+        let _ = verify_gcode_checksum_bytes(view_raw)
+
+        // Lossy UTF-8 string fed to all text parsers must never trap
+        let text: str = std.text.from_utf8_lossy(view_raw)
+        let _ = try parse_stl_ascii(text)
+        let _ = try parse_obj(text)
+        let _ = try parse_mtl(text)
+        let _ = try parse_gcode(text)
+        let _ = verify_gcode_checksum(text)
+    }
+}

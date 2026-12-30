@@ -1,0 +1,341 @@
+/// Unit & integration tests for 3D vector math, AABB, Binary & ASCII STL codecs,
+/// smart Binary-vs-ASCII auto-detection (including the `"solid "` binary header trap),
+/// watertight manifold analysis (`std.SecureMap`), normal/winding ops, and JSON export.
+namespace stl_obj_gcode
+
+/// Helper: build a watertight 10x10x10 mm cube `[0, 10]^3` (12 CCW outward triangles).
+priv fn make_cube_10mm(name: str) -> StlMesh {
+    let p000: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+    let p100: Vec3 = Vec3.new(10.0, 0.0, 0.0)
+    let p110: Vec3 = Vec3.new(10.0, 10.0, 0.0)
+    let p010: Vec3 = Vec3.new(0.0, 10.0, 0.0)
+    let p001: Vec3 = Vec3.new(0.0, 0.0, 10.0)
+    let p101: Vec3 = Vec3.new(10.0, 0.0, 10.0)
+    let p111: Vec3 = Vec3.new(10.0, 10.0, 10.0)
+    let p011: Vec3 = Vec3.new(0.0, 10.0, 10.0)
+
+    let tris: Vec<Triangle> = Vec.with_capacity<Triangle>(12u64)
+    // -Z bottom (normal 0, 0, -1)
+    tris.push(Triangle.from_vertices(p000, p010, p110))
+    tris.push(Triangle.from_vertices(p000, p110, p100))
+    // +Z top (normal 0, 0, +1)
+    tris.push(Triangle.from_vertices(p001, p101, p111))
+    tris.push(Triangle.from_vertices(p001, p111, p011))
+    // -Y front (normal 0, -1, 0)
+    tris.push(Triangle.from_vertices(p000, p100, p101))
+    tris.push(Triangle.from_vertices(p000, p101, p001))
+    // +Y back (normal 0, +1, 0)
+    tris.push(Triangle.from_vertices(p010, p011, p111))
+    tris.push(Triangle.from_vertices(p010, p111, p110))
+    // -X left (normal -1, 0, 0)
+    tris.push(Triangle.from_vertices(p000, p001, p011))
+    tris.push(Triangle.from_vertices(p000, p011, p010))
+    // +X right (normal +1, 0, 0)
+    tris.push(Triangle.from_vertices(p100, p110, p111))
+    tris.push(Triangle.from_vertices(p100, p111, p101))
+
+    StlMesh.with_triangles(name, move tris)
+}
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "math3d: Vec3 and BoundingBox3 operations" {
+    let a: Vec3 = Vec3.new(3.0, 4.0, 0.0)
+    let b: Vec3 = Vec3.new(0.0, 0.0, 5.0)
+    assert approx(a.len(), 5.0, 1e-12)
+    assert approx(a.dot(b), 0.0, 1e-12)
+    assert a.cross(b) == Vec3.new(20.0, -15.0, 0.0)
+    assert a.normalize().approx_eq(Vec3.new(0.6, 0.8, 0.0), 1e-12)
+    assert Vec3.zero().normalize() == Vec3.zero()
+    assert approx(Vec3.new(1.0, 2.0, 3.0).distance(Vec3.new(4.0, 6.0, 3.0)), 5.0, 1e-12)
+    assert a.add(b) == Vec3.new(3.0, 4.0, 5.0)
+    assert a.sub(b) == Vec3.new(3.0, 4.0, -5.0)
+    assert a.scale(2.0) == Vec3.new(6.0, 8.0, 0.0)
+
+    let box1: BoundingBox3 = BoundingBox3.from_point(Vec3.new(-2.0, 1.0, 0.0))
+    box1.expand(Vec3.new(8.0, 11.0, 20.0))
+    assert box1.size() == Vec3.new(10.0, 10.0, 20.0)
+    assert box1.center() == Vec3.new(3.0, 6.0, 10.0)
+    assert approx(box1.volume(), 2000.0, 1e-12)
+    assert box1.contains(Vec3.new(0.0, 5.0, 10.0))
+    assert !box1.contains(Vec3.new(9.0, 5.0, 10.0))
+
+    let box2: BoundingBox3 = BoundingBox3.new(Vec3.new(-5.0, 0.0, 2.0), Vec3.new(4.0, 20.0, 25.0))
+    let merged: BoundingBox3 = box1.merge(box2)
+    assert merged.min == Vec3.new(-5.0, 0.0, 0.0)
+    assert merged.max == Vec3.new(8.0, 20.0, 25.0)
+}
+
+test "stl: 10x10x10 mm cube in Binary STL and ASCII STL verifies volume=1000, area=600, watertight manifold" {
+    let cube: StlMesh = make_cube_10mm("cube_10mm")
+    let stats_direct: MeshStats = analyze_mesh(cube)
+    assert stats_direct.triangle_count == 12u64
+    assert approx(stats_direct.surface_area, 600.0, 1e-9)
+    assert approx(stats_direct.signed_volume, 1000.0, 1e-9)
+    assert stats_direct.degenerate_triangle_count == 0u64
+    assert stats_direct.unique_directed_edges == 36u64
+    assert stats_direct.boundary_edges == 0u64
+    assert stats_direct.non_manifold_edges == 0u64
+    assert stats_direct.inverted_winding_edges == 0u64
+    assert stats_direct.is_watertight_manifold()
+    let .Some(bb) = stats_direct.bounding_box else { assert false; return }
+    assert bb.min == Vec3.new(0.0, 0.0, 0.0)
+    assert bb.max == Vec3.new(10.0, 10.0, 10.0)
+    assert bb.size() == Vec3.new(10.0, 10.0, 10.0)
+    assert bb.center() == Vec3.new(5.0, 5.0, 5.0)
+
+    // Binary STL round-trip + peek + auto-detect
+    let bin: Vec<u8> = encode_stl_binary(cube)?
+    assert bin.len() == 84u64 + 12u64 * 50u64
+    assert detect_stl_format(bin.view_of()) == .Binary
+    let (hdr_name, tri_cnt) = peek_stl_binary_header(bin.view_of())?
+    assert hdr_name == "cube_10mm"
+    assert tri_cnt == 12u32
+    let from_bin: StlMesh = parse_stl(bin.view_of())?
+    assert from_bin.name == "cube_10mm"
+    assert from_bin.triangle_count() == 12u64
+    let stats_bin: MeshStats = analyze_mesh(from_bin)
+    assert approx(stats_bin.surface_area, 600.0, 1e-4)
+    assert approx(stats_bin.signed_volume, 1000.0, 1e-4)
+    assert stats_bin.is_watertight_manifold()
+
+    // ASCII STL round-trip + auto-detect
+    let ascii: str = encode_stl_ascii(cube)
+    assert detect_stl_format(ascii) == .Ascii
+    let from_ascii: StlMesh = parse_stl(ascii)?
+    assert from_ascii.name == "cube_10mm"
+    assert from_ascii.triangle_count() == 12u64
+    let stats_ascii: MeshStats = analyze_mesh(from_ascii)
+    assert approx(stats_ascii.surface_area, 600.0, 1e-9)
+    assert approx(stats_ascii.signed_volume, 1000.0, 1e-9)
+    assert stats_ascii.is_watertight_manifold()
+}
+
+test "stl: removing 1 triangle breaks watertight manifold with exactly 3 boundary edges" {
+    let cube: StlMesh = make_cube_10mm("open_cube")
+    let _ = cube.triangles.pop()?
+    assert cube.triangle_count() == 11u64
+    let stats: MeshStats = analyze_mesh(cube)
+    assert !stats.is_watertight_manifold()
+    assert stats.boundary_edges == 3u64
+    assert stats.non_manifold_edges == 0u64
+    assert stats.inverted_winding_edges == 0u64
+    assert approx(stats.surface_area, 550.0, 1e-9)
+}
+
+test "stl: flipping 1 triangle detects inverted winding and non-manifold edges; flipping whole mesh negates signed volume" {
+    let one_flipped: StlMesh = make_cube_10mm("one_flipped")
+    one_flipped.triangles[0u64] = one_flipped.triangles[0u64].flipped()
+    let s1: MeshStats = analyze_mesh(one_flipped)
+    assert !s1.is_watertight_manifold()
+    assert s1.boundary_edges == 3u64
+    assert s1.inverted_winding_edges == 3u64
+    assert s1.non_manifold_edges == 3u64
+
+    let whole_flipped: StlMesh = make_cube_10mm("whole_flipped")
+    whole_flipped.flip_winding()
+    let s2: MeshStats = analyze_mesh(whole_flipped)
+    assert s2.is_watertight_manifold()
+    assert approx(s2.signed_volume, -1000.0, 1e-9)
+    assert approx(s2.abs_volume(), 1000.0, 1e-9)
+
+    // Recompute normals restores exact geometric normals after zeroing
+    let zeroed: StlMesh = make_cube_10mm("zeroed_normals")
+    for i in 0u64..zeroed.triangles.len() {
+        zeroed.triangles[i].normal = Vec3.zero()
+    }
+    zeroed.recompute_normals()
+    for i in 0u64..zeroed.triangles.len() {
+        assert approx(zeroed.triangles[i].normal.len(), 1.0, 1e-12)
+        assert zeroed.triangles[i].normal.approx_eq(zeroed.triangles[i].computed_normal(), 1e-12)
+    }
+}
+
+test "stl: classic trap — Binary STL whose 80-byte header begins with 'solid BinaryCube...'" {
+    let cube: StlMesh = make_cube_10mm("solid BinaryCube exported by CAD")
+    let bin: Vec<u8> = encode_stl_binary(cube)?
+    assert bin.len() == 684u64
+    // Starts literally with ASCII "solid BinaryCube..."
+    assert bin[0u64] == 's' && bin[1u64] == 'o' && bin[2u64] == 'l' && bin[3u64] == 'i' && bin[4u64] == 'd' && bin[5u64] == ' '
+    assert detect_stl_format(bin.view_of()) == .Binary
+    let parsed: StlMesh = parse_stl(bin.view_of())?
+    assert parsed.name == "solid BinaryCube exported by CAD"
+    assert parsed.triangle_count() == 12u64
+    let stats: MeshStats = analyze_mesh(parsed)
+    assert stats.is_watertight_manifold()
+    assert approx(stats.signed_volume, 1000.0, 1e-4)
+
+    // Even when all 80 header bytes are space-padded (zero NULs in header), still detected as Binary!
+    let space_hdr: [u8; 80] = [' '; 80]
+    let prefix: [u8] = "solid SpacePaddedBinaryHeader"
+    for i in 0u64..prefix.len() {
+        space_hdr[i] = prefix[i]
+    }
+    let cube2: StlMesh = StlMesh.from_header("solid SpacePaddedBinaryHeader", space_hdr, move cube.triangles)
+    let bin2: Vec<u8> = encode_stl_binary(cube2)?
+    assert detect_stl_format(bin2.view_of()) == .Binary
+    let parsed2: StlMesh = parse_stl(bin2.view_of())?
+    assert parsed2.name == "solid SpacePaddedBinaryHeader"
+    assert parsed2.triangle_count() == 12u64
+}
+
+test "stl: degenerate triangle, non-manifold fin, attribute byte count, and JSON stats export" {
+    let m: StlMesh = make_cube_10mm("deg_test")
+    // Add a degenerate zero-area collinear triangle
+    m.triangles.push(Triangle.new(
+        Vec3.zero(),
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(5.0, 0.0, 0.0),
+        Vec3.new(10.0, 0.0, 0.0),
+    ))
+    let s_deg: MeshStats = analyze_mesh(m)
+    assert s_deg.degenerate_triangle_count == 1u64
+    assert !s_deg.is_watertight_manifold()
+
+    // Non-manifold fin: attach a 3rd triangle sharing edge (0,0,0)->(10,0,0)
+    let fin: StlMesh = make_cube_10mm("fin_test")
+    fin.triangles.push(Triangle.from_vertices(
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(10.0, 0.0, 0.0),
+        Vec3.new(5.0, -5.0, -5.0),
+    ))
+    let s_fin: MeshStats = analyze_mesh(fin)
+    assert !s_fin.is_watertight_manifold()
+    assert s_fin.non_manifold_edges > 0u64
+
+    // Attribute byte count (e.g. VisCAM RGB555 color) preserved across binary encode/decode
+    let colored: StlMesh = make_cube_10mm("colored")
+    colored.triangles[0u64].attr_byte_count = 0x801Fu16
+    colored.triangles[11u64].attr_byte_count = 0xFC00u16
+    let bin: Vec<u8> = encode_stl_binary(colored)?
+    let dec: StlMesh = parse_stl_binary(bin.view_of())?
+    assert dec.triangles[0u64].attr_byte_count == 0x801Fu16
+    assert dec.triangles[11u64].attr_byte_count == 0xFC00u16
+
+    // JSON export validity & fields
+    let st: MeshStats = analyze_mesh(dec)
+    let json_str: str = stats_to_json(st)
+    let jv: std.json.Value = std.json.Value.parse(json_str)?
+    assert jv.is_object()
+    let cur: std.json.Cursor = std.json.Cursor.new(json_str)
+    assert cur.field("triangle_count")?.as_u64()? == 12u64
+    assert cur.field("is_watertight_manifold")?.as_bool()?
+    assert cur.field("boundary_edges")?.as_u64()? == 0u64
+    assert approx(cur.field("surface_area")?.as_f64()?, 600.0, 1e-4)
+    assert approx(cur.field("signed_volume")?.as_f64()?, 1000.0, 1e-4)
+}
+
+test "stl: error handling for empty, truncated, mismatched binary, NaN floats, and bad ASCII syntax" {
+    let e_empty: Result<StlMesh, CadError> = try parse_stl(b"")
+    assert e_empty == .Err(.Empty)
+
+    let e_trunc: Result<(str, u32), CadError> = try peek_stl_binary_header(b"short binary header")
+    assert e_trunc == .Err(CadError.TruncatedBinaryStl { expected: 84u64, found: 19u64 })
+
+    // 84-byte buffer claiming 5 triangles (expected 334 bytes)
+    let bad_len: std.bytes.Bytes = std.bytes.Bytes.with_capacity(84u64)
+    for _ in 0u64..80u64 { bad_len.push_byte(0u8) }
+    bad_len.push_u32_le(5u32)
+    let e_mis: Result<(str, u32), CadError> = try peek_stl_binary_header(bad_len.view_of())
+    assert e_mis == .Err(CadError.BinaryStlSizeMismatch { expected: 334u64, found: 84u64 })
+
+    // Limit check
+    let cube: StlMesh = make_cube_10mm("lim")
+    let bin: Vec<u8> = encode_stl_binary(cube)?
+    let e_lim: Result<StlMesh, CadError> = try parse_stl_binary_with_limit(bin.view_of(), 10u64)
+    assert e_lim == .Err(CadError.TooManyElements { count: 12u64, limit: 10u64 })
+
+    // NaN inside binary STL triangle
+    let nan_bin: Vec<u8> = bin.clone()
+    // Overwrite first f32 of normal (offset 84..88) with quiet NaN 0x7FC00000
+    nan_bin[84u64] = 0x00u8
+    nan_bin[85u64] = 0x00u8
+    nan_bin[86u64] = 0xC0u8
+    nan_bin[87u64] = 0x7Fu8
+    let e_nan: Result<StlMesh, CadError> = try parse_stl_binary(nan_bin.view_of())
+    assert e_nan == .Err(CadError.NonFiniteNumber { line: 0u64 })
+
+    // Empty ASCII solid is valid (0 triangles)
+    let empty_ascii: StlMesh = parse_stl_ascii("solid empty_part\r\nendsolid empty_part\r\n")?
+    assert empty_ascii.name == "empty_part"
+    assert empty_ascii.is_empty()
+    assert !analyze_mesh(empty_ascii).is_watertight_manifold()
+
+    // Unclosed ASCII solid fails cleanly
+    let bad_ascii: Result<StlMesh, CadError> = try parse_stl_ascii("solid broken\n  facet normal 0 0 1\n    outer loop\n")
+    assert bad_ascii.is_err()
+
+    // Error formatting returns non-empty diagnostic strings
+    assert !CadError.format(.Empty).is_empty()
+    assert !CadError.format(CadError.BinaryStlSizeMismatch { expected: 134u64, found: 84u64 }).is_empty()
+}
+
+test "stl: translation-invariant volume, tetrahedron exact volume, weld tolerance, and raw non-UTF8 binary header" {
+    // 1. Translated 10x10x10 cube shifted far from origin: signed_volume must stay exact 1000.0
+    let shifted: StlMesh = make_cube_10mm("shifted")
+    let offset: Vec3 = Vec3.new(125.0, -75.0, 250.0)
+    for i in 0u64..shifted.triangles.len() {
+        shifted.triangles[i].v0 = shifted.triangles[i].v0.add(offset)
+        shifted.triangles[i].v1 = shifted.triangles[i].v1.add(offset)
+        shifted.triangles[i].v2 = shifted.triangles[i].v2.add(offset)
+    }
+    let s_shifted: MeshStats = analyze_mesh(shifted)
+    assert s_shifted.is_watertight_manifold()
+    assert approx(s_shifted.signed_volume, 1000.0, 1e-6)
+    assert approx(s_shifted.surface_area, 600.0, 1e-6)
+
+    // 2. Right-corner tetrahedron (0,0,0), (6,0,0), (0,6,0), (0,0,6) -> exact volume = 36.0
+    let a: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+    let bx: Vec3 = Vec3.new(6.0, 0.0, 0.0)
+    let cy: Vec3 = Vec3.new(0.0, 6.0, 0.0)
+    let dz: Vec3 = Vec3.new(0.0, 0.0, 6.0)
+    let ttris: Vec<Triangle> = Vec.with_capacity<Triangle>(4u64)
+    ttris.push(Triangle.from_vertices(a, cy, bx))   // z=0 face (-Z)
+    ttris.push(Triangle.from_vertices(a, bx, dz))   // y=0 face (-Y)
+    ttris.push(Triangle.from_vertices(a, dz, cy))   // x=0 face (-X)
+    ttris.push(Triangle.from_vertices(bx, cy, dz))  // slanted face (+1,+1,+1)
+    let tet: StlMesh = StlMesh.with_triangles("tetra", move ttris)
+    let s_tet: MeshStats = analyze_mesh(tet)
+    assert s_tet.is_watertight_manifold()
+    assert s_tet.unique_directed_edges == 12u64
+    assert approx(s_tet.signed_volume, 36.0, 1e-9)
+    let expected_tet_area: f64 = 18.0 + 18.0 + 18.0 + 18.0 * 3.0f64.sqrt()
+    assert approx(s_tet.surface_area, expected_tet_area, 1e-9)
+
+    // 3. Welding tolerance: 1e-6 mm f32 jitter welds at 1e-5 mm, while 0.01 mm crack is detected
+    let jittered: StlMesh = make_cube_10mm("jitter")
+    jittered.triangles[0u64].v0 = jittered.triangles[0u64].v0.add(Vec3.new(1e-6, -1e-6, 0.0))
+    assert analyze_mesh_with_tolerance(jittered, 1e-5).is_watertight_manifold()
+    assert !analyze_mesh_with_tolerance(jittered, 1e-8).is_watertight_manifold()
+
+    // 4. Binary STL with raw non-UTF-8 bytes in 80-byte header preserves exact header bytes
+    let raw_hdr: [u8; 80] = [0u8; 80]
+    raw_hdr[0u64] = 'C'
+    raw_hdr[1u64] = 'O'
+    raw_hdr[2u64] = 'L'
+    raw_hdr[3u64] = '='
+    raw_hdr[4u64] = 0xFFu8
+    raw_hdr[5u64] = 0xFEu8
+    raw_hdr[6u64] = 0x80u8
+    let raw_mesh: StlMesh = StlMesh.from_header("COL=", raw_hdr, move tet.triangles)
+    let raw_bin: Vec<u8> = encode_stl_binary(raw_mesh)?
+    let (pk_name, pk_cnt) = peek_stl_binary_header(raw_bin.view_of())?
+    assert pk_name == "COL="
+    assert pk_cnt == 4u32
+    let dec_raw: StlMesh = parse_stl_binary(raw_bin.view_of())?
+    assert dec_raw.header == raw_hdr
+    assert encode_stl_binary(dec_raw)? == raw_bin
+
+    // 5. Case-insensitive ASCII STL with scientific notation and CRLF
+    let sci_stl: str = "SOLID SciTri\r\n  Facet Normal 0.0e+00 0.0E+00 1.0e0\r\n    OUTER LOOP\r\n      VERTEX 0.0 0.0 0.0\r\n      vertex 2.0e+01 0.0 0.0\r\n      Vertex 0.0 1.0e1 0.0\r\n    EndLoop\r\n  EndFacet\r\nENDSOLID SciTri\r\n"
+    let sci_mesh: StlMesh = parse_stl_ascii(sci_stl)?
+    assert sci_mesh.name == "SciTri"
+    assert sci_mesh.triangle_count() == 1u64
+    assert approx(sci_mesh.triangles[0u64].area(), 100.0, 1e-9)
+
+    // Non-finite ASCII coordinate rejected
+    let nan_ascii: Result<StlMesh, CadError> = try parse_stl_ascii("solid bad\n  facet normal 0 0 1\n    outer loop\n      vertex NaN 0 0\n      vertex 1 0 0\n      vertex 0 1 0\n    endloop\n  endfacet\nendsolid bad\n")
+    assert nan_ascii.is_err()
+}

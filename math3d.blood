@@ -1,0 +1,465 @@
+/// 3D vector algebra, axis-aligned bounding boxes (AABB), zero-allocation Binary STL header peeking,
+/// and shared pure-Blood ASCII / float / JSON utilities.
+namespace stl_obj_gcode
+
+/// Default numerical epsilon for floating-point geometry comparisons.
+pub const DEFAULT_EPSILON: f64 = 1e-9
+
+/// Default spatial quantization tolerance (in mesh units, typically mm) for manifold vertex welding (`10 nm` at mm scale).
+pub const DEFAULT_WELD_TOLERANCE: f64 = 1e-5
+
+/// Minimum byte size of a valid Binary STL file (80-byte header + 4-byte `u32` LE triangle count).
+pub const STL_BINARY_HEADER_SIZE: u64 = 84u64
+
+/// Exact byte size of each triangle record in a Binary STL file (12 x `f32` LE + 1 x `u16` LE attribute count).
+pub const STL_BINARY_TRIANGLE_SIZE: u64 = 50u64
+
+/// 2D texture coordinate `(u, v)` used by Wavefront `.obj` (`vt`).
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub u: f64,
+    pub v: f64,
+}
+
+/// Construct a `Vec2` from `(u, v)`.
+@inline
+pub fn Vec2.new(u: f64, v: f64) -> Vec2 {
+    Vec2 { u, v }
+}
+
+/// The zero 2D vector `(0.0, 0.0)`.
+@inline
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { u: 0.0, v: 0.0 }
+}
+
+/// Returns `true` when both coordinates are within `eps` of each other.
+@inline
+pub fn Vec2.approx_eq(a: Vec2, b: Vec2, eps: f64) -> bool {
+    (a.u - b.u).abs() <= eps && (a.v - b.v).abs() <= eps
+}
+
+/// 3D Cartesian vector or point `(x, y, z)` in `f64` precision.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Construct a `Vec3` from `(x, y, z)`.
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+/// The zero 3D vector `(0.0, 0.0, 0.0)`.
+@inline
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Component-wise vector addition `a + b`.
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+/// Component-wise vector subtraction `a - b`.
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// Scalar multiplication `v * s`.
+@inline
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// Component-wise negation `-v`.
+@inline
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+/// Euclidean dot product `a . b`.
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Right-handed 3D cross product `a x b`.
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+/// Squared Euclidean norm `|v|^2`.
+@inline
+pub fn Vec3.len_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+/// Euclidean norm `|v|`.
+@inline
+pub fn Vec3.len(v: Vec3) -> f64 {
+    v.len_sq().sqrt()
+}
+
+/// Returns the unit vector in the direction of `v`, or `Vec3.zero()` when `|v| == 0` or non-finite.
+@inline
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let l: f64 = v.len()
+    if l > 0.0 && l.is_finite() {
+        v.scale(1.0 / l)
+    } else {
+        Vec3.zero()
+    }
+}
+
+/// Euclidean distance `|a - b|` between two 3D points.
+@inline
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 {
+    a.sub(b).len()
+}
+
+/// Returns `true` when all three components are finite (neither NaN nor infinite).
+@inline
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Returns `true` when every coordinate difference `|a_i - b_i| <= eps`.
+@inline
+pub fn Vec3.approx_eq(a: Vec3, b: Vec3, eps: f64) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.z - b.z).abs() <= eps
+}
+
+/// 3D axis-aligned bounding box (AABB) defined by inclusive `min` and `max` corners.
+@derive(Copy, Eq, Show)
+pub struct BoundingBox3 {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+/// Construct a `BoundingBox3` directly from `min` and `max` corners.
+@inline
+pub fn BoundingBox3.new(min: Vec3, max: Vec3) -> BoundingBox3 {
+    BoundingBox3 { min, max }
+}
+
+/// Construct a degenerate `BoundingBox3` containing a single point `p`.
+@inline
+pub fn BoundingBox3.from_point(p: Vec3) -> BoundingBox3 {
+    BoundingBox3 { min: p, max: p }
+}
+
+/// Expand `b` in place to enclose point `p`.
+@inline
+pub fn BoundingBox3.expand(mut b: BoundingBox3, p: Vec3) {
+    if p.x < b.min.x { b.min.x = p.x }
+    if p.y < b.min.y { b.min.y = p.y }
+    if p.z < b.min.z { b.min.z = p.z }
+    if p.x > b.max.x { b.max.x = p.x }
+    if p.y > b.max.y { b.max.y = p.y }
+    if p.z > b.max.z { b.max.z = p.z }
+}
+
+/// Return the smallest `BoundingBox3` enclosing both `a` and `b`.
+@inline
+pub fn BoundingBox3.merge(a: BoundingBox3, b: BoundingBox3) -> BoundingBox3 {
+    BoundingBox3 {
+        min: Vec3 {
+            x: a.min.x.min(b.min.x),
+            y: a.min.y.min(b.min.y),
+            z: a.min.z.min(b.min.z),
+        },
+        max: Vec3 {
+            x: a.max.x.max(b.max.x),
+            y: a.max.y.max(b.max.y),
+            z: a.max.z.max(b.max.z),
+        },
+    }
+}
+
+/// Extents `(dx, dy, dz) = max - min` of the bounding box.
+@inline
+pub fn BoundingBox3.size(b: BoundingBox3) -> Vec3 {
+    b.max.sub(b.min)
+}
+
+/// Midpoint `(min + max) * 0.5` of the bounding box.
+@inline
+pub fn BoundingBox3.center(b: BoundingBox3) -> Vec3 {
+    b.min.add(b.max).scale(0.5)
+}
+
+/// Axis-aligned bounding volume `dx * dy * dz`.
+@inline
+pub fn BoundingBox3.volume(b: BoundingBox3) -> f64 {
+    let s: Vec3 = b.size()
+    s.x * s.y * s.z
+}
+
+/// Returns `true` when `p` lies inside or on the boundary of `b`.
+@inline
+pub fn BoundingBox3.contains(b: BoundingBox3, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x
+        && p.y >= b.min.y && p.y <= b.max.y
+        && p.z >= b.min.z && p.z <= b.max.z
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation Binary STL header peek & validation
+// ---------------------------------------------------------------------------
+
+/// Find the trimmed length of the 80-byte Binary STL header (stopping at first NUL byte and
+/// trimming trailing ASCII whitespace). Pure slice scan, zero allocations.
+@inline
+priv fn binary_stl_header_text_len(bytes: [u8]) -> u64 requires bytes.len() >= 80u64 {
+    let end: u64 = 0u64
+    while end < 80u64 && bytes[end] != 0u8 {
+        end += 1u64
+    }
+    while end > 0u64 && is_ascii_ws(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    end
+}
+
+/// Zero-allocation Binary STL header inspector returning the borrowed trimmed header byte slice
+/// and the declared `u32` LE triangle count, after validating exact length `84 + 50 * n`.
+/// Guaranteed 0 heap allocations for any header length (up to all 80 bytes).
+pub fn peek_stl_binary_header_bytes(bytes: [u8]) -> ([u8], u32) fails { CadError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n < STL_BINARY_HEADER_SIZE {
+        fail CadError.TruncatedBinaryStl { expected: STL_BINARY_HEADER_SIZE, found: n }
+    }
+    let tri_count: u32 = std.bytes.load_u32_le(bytes, 80u64)
+    let expected: u64 = STL_BINARY_HEADER_SIZE + tri_count.to_u64() * STL_BINARY_TRIANGLE_SIZE
+    if n != expected {
+        fail CadError.BinaryStlSizeMismatch { expected, found: n }
+    }
+    let text_len: u64 = binary_stl_header_text_len(bytes)
+    (bytes[0u64..text_len], tri_count)
+}
+
+/// Zero-allocation Binary STL header validator returning `(header_text, triangle_count)`.
+///
+/// Validates the 80-byte header + 4-byte `u32` LE triangle count and verifies exact file size
+/// `84 + 50 * triangle_count`. Extracts the longest valid UTF-8 prefix before the first NUL byte
+/// (with trailing whitespace trimmed). Executes with **0 heap allocations** (provable under
+/// `@budget(max_heap_allocs: 0)`) for inline-SSO header names (`<= 23` UTF-8 bytes); use
+/// `peek_stl_binary_header_bytes` for guaranteed 0-alloc inspection of full 80-byte headers.
+pub fn peek_stl_binary_header(bytes: [u8]) -> (str, u32) fails { CadError } {
+    let (hdr_bytes, tri_count) = peek_stl_binary_header_bytes(bytes)?
+    let valid_len: u64 = if std.bytes.is_valid_utf8(hdr_bytes) {
+        hdr_bytes.len()
+    } else {
+        let p: u64 = 0u64
+        while p < hdr_bytes.len() && hdr_bytes[p] < 128u8 {
+            p += 1u64
+        }
+        p
+    }
+    let name: str = if valid_len == 0u64 {
+        ""
+    } else {
+        std.bytes.to_str(hdr_bytes[0u64..valid_len]) catch {
+            std.Malformed { at } => fail CadError.InvalidUtf8 { at }
+        }
+    }
+    (name, tri_count)
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure ASCII, float, and JSON serialization helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+@inline
+priv fn eq_ascii_ci(word: [u8], lower_lit: [u8]) -> bool {
+    if word.len() != lower_lit.len() {
+        return false
+    }
+    for i in 0u64..word.len() {
+        if ascii_lower(word[i]) != lower_lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn starts_with_ascii_ci(bytes: [u8], lower_prefix: [u8]) -> bool {
+    if bytes.len() < lower_prefix.len() {
+        return false
+    }
+    for i in 0u64..lower_prefix.len() {
+        if ascii_lower(bytes[i]) != lower_prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize `-0.0` to `+0.0`.
+@inline
+priv fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Parse a finite IEEE-754 `f64` from an ASCII byte slice (rejecting NaN, Inf, and trailing junk).
+priv fn parse_finite_f64_bytes(slice: [u8], line: u64) -> f64 fails { CadError } {
+    if slice.len() == 0u64 {
+        fail CadError.InvalidFloat { line }
+    }
+    let val: f64 = std.num.parse_f64_bytes(slice) catch {
+        std.Malformed { .. } => fail CadError.InvalidFloat { line }
+    }
+    if !val.is_finite() {
+        fail CadError.NonFiniteNumber { line }
+    }
+    clean_zero(val)
+}
+
+/// Parse an unsigned decimal `u32` from a non-empty ASCII digit slice.
+priv fn parse_u32_bytes(slice: [u8], line: u64) -> u32 fails { CadError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        fail CadError.InvalidInt { line }
+    }
+    let acc: u64 = 0u64
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    for i in 0u64..n {
+        let b: u8 = slice[i]
+        if !is_ascii_digit(b) {
+            fail CadError.InvalidInt { line }
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > max_u32 {
+            fail CadError.InvalidInt { line }
+        }
+    }
+    acc.to_u32()
+}
+
+/// Parse a signed decimal `i64` from a non-empty ASCII byte slice.
+priv fn parse_i64_bytes(slice: [u8], line: u64) -> i64 fails { CadError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        fail CadError.InvalidInt { line }
+    }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if slice[0u64] == '-' {
+        neg = true
+        pos = 1u64
+    } else if slice[0u64] == '+' {
+        pos = 1u64
+    }
+    if pos >= n {
+        fail CadError.InvalidInt { line }
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while pos < n {
+        let b: u8 = slice[pos]
+        if !is_ascii_digit(b) {
+            fail CadError.InvalidInt { line }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail CadError.InvalidInt { line }
+        }
+        acc = acc * 10u64 + d
+        pos += 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            0i64 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+}
+
+/// Append a clean shortest-representation `f64` (never `-0`) to a `std.text.Builder`.
+@inline
+priv fn push_f64_clean(mut out: std.text.Builder, v: f64) {
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, clean_zero(v))
+    out.push_str(tmp)
+}
+
+/// Write a `Vec3` as a JSON object `{"x":...,"y":...,"z":...}`.
+priv fn write_vec3_json(mut w: std.json.Writer, v: Vec3) {
+    w.begin_object()
+    w.field_f64("x", clean_zero(v.x))
+    w.field_f64("y", clean_zero(v.y))
+    w.field_f64("z", clean_zero(v.z))
+    w.end_object()
+}
+
+/// Write a `BoundingBox3` as a JSON object `{"min":{...},"max":{...},"size":{...},"center":{...}}`.
+priv fn write_bbox_json(mut w: std.json.Writer, b: BoundingBox3) {
+    w.begin_object()
+    w.key("min")
+    write_vec3_json(mut w, b.min)
+    w.key("max")
+    write_vec3_json(mut w, b.max)
+    w.key("size")
+    write_vec3_json(mut w, b.size())
+    w.key("center")
+    write_vec3_json(mut w, b.center())
+    w.end_object()
+}
+
+/// Copy a `str` slice into an owned `str` (used on valid UTF-8 byte ranges from `str` inputs).
+priv fn bytes_to_str_checked(slice: [u8], base_off: u64) -> str fails { CadError } {
+    if slice.len() == 0u64 {
+        return ""
+    }
+    std.bytes.to_str(slice) catch {
+        std.Malformed { at } => fail CadError.InvalidUtf8 { at: base_off + at }
+    }
+}

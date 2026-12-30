@@ -1,0 +1,55 @@
+/// Error types for Binary & ASCII STL, Wavefront `.obj` & `.mtl`, and RS-274 / Marlin / Klipper / RepRap `.gcode`.
+namespace stl_obj_gcode
+
+/// Errors returned while parsing, validating, converting, or encoding 3D CAD and G-code assets.
+@derive(Copy, Eq, Show)
+pub enum CadError {
+    /// Input buffer or string is empty.
+    Empty,
+    /// Binary STL buffer is shorter than the required minimum (84 bytes for header + triangle count).
+    TruncatedBinaryStl { pub expected: u64, pub found: u64 },
+    /// Binary STL byte length does not equal `84 + 50 * triangle_count`.
+    BinaryStlSizeMismatch { pub expected: u64, pub found: u64 },
+    /// Structural or keyword syntax error in an ASCII STL document at 1-based `line`.
+    InvalidStlSyntax { pub line: u64 },
+    /// Failed to parse a floating-point coordinate or numeric parameter at 1-based `line`.
+    InvalidFloat { pub line: u64 },
+    /// Failed to parse an integer index, code, or count at 1-based `line`.
+    InvalidInt { pub line: u64 },
+    /// Encountered a `NaN` or infinite floating-point value at 1-based `line` (or triangle index in binary STL).
+    NonFiniteNumber { pub line: u64 },
+    /// Structural or directive syntax error in a Wavefront `.obj` document at 1-based `line`.
+    InvalidObjSyntax { pub line: u64 },
+    /// Zero or out-of-bounds vertex/texcoord/normal index in a Wavefront `.obj` face at 1-based `line`.
+    InvalidObjIndex { pub line: u64 },
+    /// Structural or directive syntax error in a Wavefront `.mtl` library at 1-based `line`.
+    InvalidMtlSyntax { pub line: u64 },
+    /// Syntax error in a G-code line at 1-based `line`.
+    InvalidGcodeSyntax { pub line: u64 },
+    /// RepRap/RS-274 XOR checksum mismatch (`*cs`) at 1-based `line`.
+    InvalidGcodeChecksum { pub line: u64, pub expected: u8, pub found: u8 },
+    /// Declared element count exceeds anti-DoS safety ceiling.
+    TooManyElements { pub count: u64, pub limit: u64 },
+    /// Invalid UTF-8 byte sequence at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+}
+
+/// Format a `CadError` as a human-readable diagnostic message.
+pub fn CadError.format(e: CadError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .TruncatedBinaryStl { expected, found } => "truncated binary STL: expected at least ${expected} bytes, found ${found}",
+        .BinaryStlSizeMismatch { expected, found } => "binary STL size mismatch: expected exactly ${expected} bytes, found ${found}",
+        .InvalidStlSyntax { line } => "invalid ASCII STL syntax at line ${line}",
+        .InvalidFloat { line } => "invalid floating-point literal at line ${line}",
+        .InvalidInt { line } => "invalid integer literal at line ${line}",
+        .NonFiniteNumber { line } => "non-finite floating-point value (NaN or Inf) at record/line ${line}",
+        .InvalidObjSyntax { line } => "invalid Wavefront OBJ syntax at line ${line}",
+        .InvalidObjIndex { line } => "invalid or out-of-bounds Wavefront OBJ face index at line ${line}",
+        .InvalidMtlSyntax { line } => "invalid Wavefront MTL syntax at line ${line}",
+        .InvalidGcodeSyntax { line } => "invalid G-code syntax at line ${line}",
+        .InvalidGcodeChecksum { line, expected, found } => "invalid G-code XOR checksum at line ${line}: expected *${expected}, found *${found}",
+        .TooManyElements { count, limit } => "element count ${count} exceeds safety limit ${limit}",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+    }
+}
