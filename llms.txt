@@ -24,3 +24,6 @@
 - `math3d.blood` (465 LOC, 2 pub fn, 7 pub types)
 - `obj.blood` (884 LOC, 5 pub fn, 5 pub types)
 - `stl.blood` (828 LOC, 13 pub fn, 5 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
