@@ -1,0 +1,26 @@
+# stl-obj-gcode (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) 3D printing & CAD codecs: binary/ASCII STL (volume/area/manifold), Wavefront OBJ/MTL, and G-code motion/time/filament analyzer
+
+- Version: v0.1.0
+- Package name: stl_obj_gcode
+- Install: `blood pkg add github:Blood-Libs/stl-obj-gcode@v0.1.0 --name stl_obj_gcode`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/stl-obj-gcode
+- Docs: https://blood-libs.github.io/stl-obj-gcode/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.078 ms vs Rust 0.085 ms (1.09x Rust/Blood)
+- WASM32: Blood 0.078 ms vs Rust 0.112 ms
+- Native ELF: Blood 189.1 KiB vs Rust 372.0 KiB (-49%)
+- Peak RSS: Blood 1900 KiB vs Rust 2388 KiB (-20%)
+
+## Modules (5 source files, 4358 LOC, 29 pub fn)
+- `error.blood` (55 LOC, 0 pub fn, 1 pub types)
+- `gcode.blood` (911 LOC, 9 pub fn, 8 pub types)
+- `math3d.blood` (465 LOC, 2 pub fn, 7 pub types)
+- `obj.blood` (884 LOC, 5 pub fn, 5 pub types)
+- `stl.blood` (828 LOC, 13 pub fn, 5 pub types)
